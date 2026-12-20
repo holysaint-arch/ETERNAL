@@ -107,7 +107,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
     /** A server inside the running engine. */
     private data class Entry(val profile: Profile, val tag: String)
 
-    private enum class Wake { CHECK, RETEST }
+    private enum class Wake { CHECK, RETEST, NETWORK }
+
+    /** True when the last end of the OpenVPN session was only a network change, so reconnecting needs no pause. */
+    @Volatile private var quickRestart = false
 
     /** Config text -> "sing-box accepted it". Lives as long as the service process. */
     private val checkedConfigs = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
@@ -409,7 +412,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     /** Suspends until a real (non-VPN) network with internet exists. No connection attempts happen meanwhile. */
-    private suspend fun awaitNetwork() {
+    private suspend fun awaitNetwork(settleMs: Long = 600) {
         if (!noNetwork()) return
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
         val request = NetworkRequest.Builder()
@@ -425,7 +428,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         try {
             if (!noNetwork()) return
             gate.await()
-            delay(1_500) // let the new network settle before connecting
+            delay(settleMs) // let the new network settle before connecting
         } finally {
             try { connectivity.unregisterNetworkCallback(callback) } catch (e: Exception) { }
         }
@@ -472,7 +475,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             if (UserPrefs.state.value.killSwitch) engageKillSwitch()
             VpnStatus.set(VpnState.Connecting("Connection lost, reconnecting"))
             updateNotification("Reconnecting...")
-            delay(Backoff.delayMs(failures))
+            if (quickRestart) quickRestart = false else delay(Backoff.delayMs(failures))
         }
     }
 
@@ -604,6 +607,22 @@ class SmartVpnService : VpnService(), PlatformInterface {
         return SessionEnd.CONNECTED_THEN_LOST
     }
 
+    /**
+     * Right after a network change or return, checks the tunnel every half second with short timeouts (2 s) and returns
+     * the round trip as soon as it works, so the app turns "Connected" again within a moment. Gives up after
+     * [maxMs] (or when the network disappears again); the normal, slower checks take over.
+     */
+    private suspend fun quickRecover(proxy: LocalProxy, maxMs: Long = 20_000L): Long? {
+        val end = SystemClock.elapsedRealtime() + maxMs
+        while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < end) {
+            if (noNetwork()) return null
+            val ms = withContext(Dispatchers.IO) { Prober.probe(proxy, 2_000L, 2_500L) }
+            if (ms != null) return ms
+            delay(500)
+        }
+        return null
+    }
+
     /** Watches the live sing-box connection until it is lost for good (then fails) or the user stops it. */
     private suspend fun watchSingbox(list: List<Entry>, first: Entry, smart: Boolean) {
         var current = first
@@ -614,16 +633,37 @@ class SmartVpnService : VpnService(), PlatformInterface {
         wake.tryReceive()
         while (currentCoroutineContext().isActive) {
             var reason: Wake? = null
+            var recoverNow = false
             if (noNetwork()) {
                 // No internet at all. Do nothing: no probes, no server tests, no rebuild. The engine stays up and
                 // picks the new network by itself; one check follows as soon as a network is back.
                 VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                 updateNotification("Waiting for the internet...")
                 failures = 0
-                awaitNetwork()
+                awaitNetwork(400)
                 VpnStatus.log("Network is back, checking the connection")
+                recoverNow = true
             } else {
                 reason = withTimeoutOrNull(if (failures > 0) 4_000L else if (screenOn()) 20_000L else 120_000L) { wake.receive() }
+                // The internet went away while we slept: no check can work, the top of the loop handles it.
+                if (reason != null && noNetwork()) continue
+                if (reason == Wake.NETWORK) recoverNow = true
+            }
+
+            if (recoverNow) {
+                val quickProxy = local ?: return
+                VpnStatus.set(VpnState.Connecting("Reconnecting"))
+                updateNotification("Reconnecting...")
+                val back = quickRecover(quickProxy)
+                if (back != null) {
+                    failures = 0
+                    gaveUpWaiting = false
+                    VpnStatus.set(VpnState.Connected(current.profile.id, current.profile.name, back))
+                    updateNotification(null)
+                    VpnStatus.log("Connection is back")
+                    continue
+                }
+                if (noNetwork()) continue
             }
 
             if (reason == Wake.RETEST && smart) {
@@ -784,7 +824,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                         updateNotification("Waiting for the internet...")
-                        awaitNetwork()
+                        awaitNetwork(400)
                         VpnStatus.log("Network is back, restarting OpenVPN on it")
                         networkProblem = true
                         break
@@ -822,7 +862,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             }
             if (!currentCoroutineContext().isActive) return SessionEnd.CANCELLED
             // A dropped network says nothing about the server, so it does not count against it.
-            if (!networkProblem) NetworkMemory.record(networkKey, profile.id, false)
+            if (!networkProblem) NetworkMemory.record(networkKey, profile.id, false) else quickRestart = true
             withContext(Dispatchers.IO) { engine.stop() }
             ovpn = null
             withContext(Dispatchers.IO) { stopBox() }
@@ -1419,7 +1459,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val expensive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
         listener.updateDefaultInterface(name, index, expensive, false)
         if (lastInterfaceName != null && lastInterfaceName != name) {
-            wake.trySend(Wake.CHECK)
+            // The phone switched networks (Wi-Fi <-> mobile data): show it at once, then recover quickly.
+            if (VpnStatus.state.value is VpnState.Connected) VpnStatus.set(VpnState.Connecting("Switching network"))
+            wake.trySend(Wake.NETWORK)
         }
         lastInterfaceName = name
     }

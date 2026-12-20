@@ -40,10 +40,12 @@ object Prober {
     )
 
     /** Returns the round-trip time in milliseconds, or null if nothing got through. */
-    fun probe(local: LocalProxy?, timeoutMs: Long = 7000): Long? {
+    fun probe(local: LocalProxy?, timeoutMs: Long = 7000, budgetMs: Long = Long.MAX_VALUE): Long? {
         val client = clientThrough(local, timeoutMs)
+        val deadline = if (budgetMs == Long.MAX_VALUE) Long.MAX_VALUE else SystemClock.elapsedRealtime() + budgetMs
 
         for (url in urls) {
+            if (SystemClock.elapsedRealtime() >= deadline) break
             val started = SystemClock.elapsedRealtime()
             try {
                 val request = Request.Builder().url(url).header("Cache-Control", "no-cache").build()
