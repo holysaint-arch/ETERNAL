@@ -1115,7 +1115,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         statsJob = scope.launch {
             var upTotal = 0L
             var downTotal = 0L
-            var tick = 0
+            var lastNotifyAt = 0L
             // Start from the engine's own totals so the session numbers are right, then add each second as it arrives.
             clash?.let { api -> withContext(Dispatchers.IO) { api.totals() }?.let { upTotal = it.first; downTotal = it.second } }
             while (isActive) {
@@ -1132,7 +1132,13 @@ class SmartVpnService : VpnService(), PlatformInterface {
                     upTotal += up
                     downTotal += down
                     VpnStatus.setTraffic(Traffic(up, down, upTotal, downTotal))
-                    if (++tick % 2 == 0 && VpnStatus.state.value is VpnState.Connected) updateNotification(null)
+                    // Re-post the notification at most every 5 s: every post wakes the system UI, and on some phones it
+                    // makes the entry jump around the notification list.
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastNotifyAt >= 5_000L && VpnStatus.state.value is VpnState.Connected) {
+                        lastNotifyAt = now
+                        updateNotification(null)
+                    }
                     screenOn()
                 }
                 // The stream ended (screen went off, or the engine closed it). Never spin if it ends at once.
@@ -1284,6 +1290,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             .setColor(0xFF22C55E.toInt())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setWhen(notifyWhen)
             .setShowWhen(false)
             .setContentIntent(open)
             .addAction(0, "Disconnect", stop)
@@ -1292,7 +1299,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
         return builder.build()
     }
 
+    // A fixed time stamp keeps the entry in the same place in the notification list when it is updated.
+    private var notifyWhen = System.currentTimeMillis()
+
     private fun goForeground(text: String) {
+        notifyWhen = System.currentTimeMillis()
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)

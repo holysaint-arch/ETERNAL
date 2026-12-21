@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Dark graphite background of the ETERNAL icon. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#FF000000" />
+    <gradient android:angle="270" android:startColor="#FF0D0D11" android:endColor="#FF1D1D25" />
 </shape>
