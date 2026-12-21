@@ -57,6 +57,35 @@ jobs:
           cp libbox.aar "$GITHUB_WORKSPACE/app/libs/libbox.aar"
           ls -la "$GITHUB_WORKSPACE/app/libs"
 
+      # 1b) The DNS-tunnel helper programs (dnstt and Soar), small programs that ship inside the app.
+      # If one fails to build, the app is still built and tells the user that component is missing.
+      - name: Build dnstt helper
+        continue-on-error: true
+        run: |
+          set -e
+          OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs"
+          mkdir -p "$OUT/arm64-v8a" "$OUT/armeabi-v7a" "$RUNNER_TEMP/dnstt-build"
+          cd "$RUNNER_TEMP/dnstt-build"
+          go mod init eternal/dnsttbuild
+          go get www.bamsoftware.com/git/dnstt.git@v1.20240513.0
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$OUT/arm64-v8a/libdnstt.so" www.bamsoftware.com/git/dnstt.git/dnstt-client
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o "$OUT/armeabi-v7a/libdnstt.so" www.bamsoftware.com/git/dnstt.git/dnstt-client
+          ls -la "$OUT"/*/libdnstt.so
+
+      - name: Build Soar helper
+        continue-on-error: true
+        run: |
+          set -e
+          OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs"
+          mkdir -p "$OUT/arm64-v8a" "$OUT/armeabi-v7a"
+          cd "$GITHUB_WORKSPACE/app/tools/soar-helper"
+          go mod tidy
+          go vet ./...
+          go test ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$OUT/arm64-v8a/libsoar.so" .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o "$OUT/armeabi-v7a/libsoar.so" .
+          ls -la "$OUT"/*/libsoar.so
+
       # 2) The app itself
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
