@@ -656,8 +656,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
      * the round trip as soon as it works, so the app turns "Connected" again within a moment. Gives up after
      * [maxMs] (or when the network disappears again); the normal, slower checks take over.
      */
-    private suspend fun quickRecover(proxy: LocalProxy, slow: Boolean = false): Long? {
-        val end = SystemClock.elapsedRealtime() + if (slow) 60_000L else 20_000L
+    private suspend fun quickRecover(proxy: LocalProxy, slow: Boolean = false, windowMs: Long = if (slow) 60_000L else 20_000L): Long? {
+        val end = SystemClock.elapsedRealtime() + windowMs
         while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < end) {
             if (noNetwork()) return null
             val ms = withContext(Dispatchers.IO) { if (slow) Prober.probe(proxy, 10_000L, 11_000L) else Prober.probe(proxy, 1_500L, 2_000L) }
@@ -698,7 +698,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 val quickProxy = local ?: return
                 VpnStatus.set(VpnState.Connecting("Reconnecting"))
                 updateNotification("Reconnecting...")
-                val back = quickRecover(quickProxy, current.profile.tunnel != null)
+                val isTunnel = current.profile.tunnel != null
+                // After the network returns, a healthy engine answers within a second or two. If it does not, its old
+                // server connection is dead: restart the engine at once (like the OpenVPN app does) instead of waiting.
+                val back = quickRecover(quickProxy, isTunnel, if (isTunnel) 60_000L else 4_000L)
                 if (back != null) {
                     failures = 0
                     gaveUpWaiting = false
@@ -708,6 +711,12 @@ class SmartVpnService : VpnService(), PlatformInterface {
                     continue
                 }
                 if (noNetwork()) continue
+                if (!isTunnel) {
+                    VpnStatus.log("The tunnel did not come back by itself, restarting it")
+                    quickRestart = true
+                    withContext(Dispatchers.IO) { stopBox() }
+                    return
+                }
             }
 
             if (reason == Wake.RETEST && smart) {
