@@ -880,7 +880,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                         updateNotification("Waiting for the internet...")
-                        awaitNetwork(400)
+                        awaitNetwork(100)
                         VpnStatus.log("Network is back, restarting OpenVPN on it")
                         networkProblem = true
                         break
@@ -919,7 +919,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             if (!currentCoroutineContext().isActive) return SessionEnd.CANCELLED
             // A dropped network says nothing about the server, so it does not count against it.
             if (!networkProblem) NetworkMemory.record(networkKey, profile.id, false) else quickRestart = true
-            withContext(Dispatchers.IO) { engine.stop() }
+            withContext(Dispatchers.IO) { engine.stop(fast = networkProblem) }
             ovpn = null
             withContext(Dispatchers.IO) { stopBox() }
             VpnStatus.log("Connection lost")

@@ -17,8 +17,8 @@ android {
         applicationId = "app.smartvpn"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
-        versionName = "0.24.3"
+        versionCode = 32
+        versionName = "0.24.4"
 
         // The sing-box library is built for these two CPU types only.
         // arm64-v8a covers virtually every phone made since ~2017.

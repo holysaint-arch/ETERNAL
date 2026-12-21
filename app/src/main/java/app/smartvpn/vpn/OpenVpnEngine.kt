@@ -90,7 +90,7 @@ class OpenVpnEngine(
                 append("allow-recursive-routing\n")
                 append("ifconfig-nowarn\n")
                 append("verb 3\n")
-                append("connect-retry 2 300\n")
+                append("connect-retry 1 5\n")
                 append("resolv-retry 60\n")
                 append("dev tun\n")
                 append(text("config"))
@@ -113,8 +113,15 @@ class OpenVpnEngine(
         }
     }
 
-    fun stop() {
+    /** [fast]: the network is gone, so there is nobody to say goodbye to. End the program at once instead of waiting for it. */
+    fun stop(fast: Boolean = false) {
         stopping = true
+        if (fast) {
+            try { process?.destroy() } catch (e: Exception) { }
+            cleanup()
+            ended = true
+            return
+        }
         try {
             write("signal SIGINT\n")
         } catch (e: Exception) {
