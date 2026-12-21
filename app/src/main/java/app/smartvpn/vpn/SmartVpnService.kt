@@ -652,7 +652,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     /**
-     * Right after a network change or return, checks the tunnel every half second with short timeouts (2 s) and returns
+     * Right after a network change or return, checks the tunnel every quarter second with short timeouts (1.5 s) and returns
      * the round trip as soon as it works, so the app turns "Connected" again within a moment. Gives up after
      * [maxMs] (or when the network disappears again); the normal, slower checks take over.
      */
@@ -660,9 +660,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val end = SystemClock.elapsedRealtime() + if (slow) 60_000L else 20_000L
         while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < end) {
             if (noNetwork()) return null
-            val ms = withContext(Dispatchers.IO) { if (slow) Prober.probe(proxy, 10_000L, 11_000L) else Prober.probe(proxy, 2_000L, 2_500L) }
+            val ms = withContext(Dispatchers.IO) { if (slow) Prober.probe(proxy, 10_000L, 11_000L) else Prober.probe(proxy, 1_500L, 2_000L) }
             if (ms != null) return ms
-            delay(500)
+            delay(250)
         }
         return null
     }
@@ -684,7 +684,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                 updateNotification("Waiting for the internet...")
                 failures = 0
-                awaitNetwork(400)
+                awaitNetwork(120)
                 VpnStatus.log("Network is back, checking the connection")
                 recoverNow = true
             } else {
