@@ -26,12 +26,18 @@ class OpenVpnEngine(
     private val newBuilder: () -> VpnService.Builder,
     private val protectSocket: (Int) -> Boolean,
     private val onBytes: (inBytes: Long, outBytes: Long) -> Unit,
+    private val onReconnecting: () -> Unit = {},
 ) {
     @Volatile
     var connected = false
         private set
 
     /** Set when something went wrong; shown to the user. */
+    /** True while OpenVPN reports that the link to the server is down and it is trying again by itself. */
+    @Volatile
+    var reconnecting = false
+        private set
+
     @Volatile
     var failure: String? = null
         private set
@@ -232,7 +238,8 @@ class OpenVpnEngine(
                 val v = argument.split(",", limit = 3)
                 val state = v.getOrNull(1) ?: return
                 VpnStatus.log("OpenVPN: $state ${v.getOrNull(2).orEmpty()}".trim())
-                if (state == "CONNECTED") connected = true
+                if (state == "CONNECTED") { connected = true; reconnecting = false }
+                if (state == "RECONNECTING" && connected) { reconnecting = true; onReconnecting() }
                 if (state == "EXITING") ended = true
                 if (state == "AUTH_FAILED" && failure == null) failure = "Wrong username or password"
             }

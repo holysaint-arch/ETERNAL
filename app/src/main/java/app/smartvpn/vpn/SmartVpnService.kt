@@ -53,6 +53,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -819,6 +821,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 newBuilder = { Builder() },
                 protectSocket = { protect(it) },
                 onBytes = { down, up -> onOvpnBytes(down, up) },
+                onReconnecting = { ovpnEvents.trySend(Unit) },
             )
             ovpn = engine
             lastOvpnBytes = null
@@ -873,9 +876,20 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 .build()
             ovpnEvents.tryReceive() // forget old signals
             connectivity.registerNetworkCallback(netRequest, netCallback)
+            var pendingEvent = false
+            var reconnectingSince = 0L
             try {
                 while (currentCoroutineContext().isActive) {
-                    withTimeoutOrNull(if (failures > 0) 5_000L else if (screenOn()) 15_000L else 90_000L) { ovpnEvents.receive() }
+                    if (!pendingEvent) {
+                        val wait = when {
+                            engine.reconnecting -> if (screenOn()) 1_000L else 3_000L
+                            failures > 0 -> 5_000L
+                            screenOn() -> 15_000L
+                            else -> 90_000L
+                        }
+                        withTimeoutOrNull(wait) { ovpnEvents.receive() }
+                    }
+                    pendingEvent = false
                     if (noNetwork()) {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
@@ -895,7 +909,36 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         VpnStatus.log("OpenVPN connection ended: ${engine.failure ?: "closed"}")
                         break
                     }
-                    val ms = withContext(Dispatchers.IO) { Prober.probe(null, PROBE_TIMEOUT_MS) }
+                    if (engine.reconnecting) {
+                        // OpenVPN itself reports within a second that the link to the server is gone. Say so at once
+                        // (never keep showing "Connected"), and do not run slow checks while it is down.
+                        if (reconnectingSince == 0L) {
+                            reconnectingSince = SystemClock.elapsedRealtime()
+                            VpnStatus.log("The link to the server dropped")
+                        }
+                        if (VpnStatus.state.value is VpnState.Connected) {
+                            VpnStatus.set(VpnState.Connecting("Reconnecting"))
+                            updateNotification("Reconnecting...")
+                        }
+                        val check = waitOrNetworkEvent { directInternetUp(endpointsOf(profile)) }
+                        if (check.interrupted) { pendingEvent = true; continue }
+                        if (check.value == true) {
+                            // The internet works but OpenVPN is still retrying with its slowing timers: start it fresh.
+                            if (SystemClock.elapsedRealtime() - reconnectingSince >= 1_000L) {
+                                VpnStatus.log("The internet is back, restarting OpenVPN")
+                                networkProblem = true
+                                break
+                            }
+                        } else {
+                            VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
+                            updateNotification("Waiting for the internet...")
+                        }
+                        continue
+                    }
+                    reconnectingSince = 0L
+                    val probe = waitOrNetworkEvent { Prober.probe(null, PROBE_TIMEOUT_MS) }
+                    if (probe.interrupted) { pendingEvent = true; continue }
+                    val ms = probe.value
                     if (ms != null) {
                         failures = 0
                         VpnStatus.set(VpnState.Connected(profile.id, profile.name, ms))
@@ -903,7 +946,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         failures++
                         // Show the truth while we find out why, and check whether the internet itself is down.
                         if (VpnStatus.state.value is VpnState.Connected) VpnStatus.set(VpnState.Connecting("Checking the connection"))
-                        if (!withContext(Dispatchers.IO) { directInternetUp(endpointsOf(profile)) }) {
+                        val check = waitOrNetworkEvent { directInternetUp(endpointsOf(profile)) }
+                        if (check.interrupted) { pendingEvent = true; continue }
+                        if (check.value != true) {
                             VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                             updateNotification("Waiting for the internet...")
                             failures = 0
@@ -926,6 +971,25 @@ class SmartVpnService : VpnService(), PlatformInterface {
             return SessionEnd.CONNECTED_THEN_LOST
         }
         return SessionEnd.NO_SERVER
+    }
+
+    private class Waited<T>(val value: T?, val interrupted: Boolean)
+
+    /**
+     * Runs [work] on a background thread but stops waiting for it the moment the system reports a network event
+     * (the work itself may run on until its own timeout, nobody waits for it). A slow check must never make the app
+     * deaf to "the internet is back".
+     */
+    private suspend fun <T> waitOrNetworkEvent(work: () -> T): Waited<T> {
+        val job = scope.async(Dispatchers.IO) { work() }
+        try {
+            return select<Waited<T>> {
+                job.onAwait { Waited(it, false) }
+                ovpnEvents.onReceive { Waited<T>(null, true) }
+            }
+        } finally {
+            if (job.isActive) job.cancel()
+        }
     }
 
     private var lastOvpnBytes: Triple<Long, Long, Long>? = null
