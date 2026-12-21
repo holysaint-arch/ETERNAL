@@ -22,4 +22,9 @@ data class Profile(
     val addedAt: Long = System.currentTimeMillis(),
     /** Where it came from: QR scan, File: name, Clipboard, Pasted text. */
     val source: String = "Imported",
+    /**
+     * For DNS-tunnel servers (dnstt, Soar): how to start the helper program that carries the tunnel. [outbound] then
+     * describes what sing-box connects to through that helper (its address is filled in when the tunnel starts).
+     */
+    val tunnel: JsonObject? = null,
 )

@@ -65,6 +65,7 @@ object Importer {
         protocol = parsed.protocol,
         engine = parsed.engine,
         outbound = parsed.outbound,
+        tunnel = parsed.tunnel,
     )
 
     /** Pure function (no network): text -> profiles. */

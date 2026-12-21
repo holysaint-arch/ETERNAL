@@ -94,12 +94,15 @@ fun Profile.transports(): Set<String> {
 
 val Profile.isOpenVpn: Boolean get() = engine == "openvpn"
 
+/** DNS-tunnel servers need their helper program, so they are only used when picked by hand (never by Smart Connect). */
+val Profile.hasTunnel: Boolean get() = tunnel != null
+
 /** Cisco AnyConnect entries are handed to the official Cisco Secure Client; this app has no engine for them. */
 val Profile.isCisco: Boolean get() = engine == "cisco"
 
 /** The servers Smart Connect may use: switched on, and matching the TCP/UDP choice. */
 fun usableProfiles(all: List<Profile>, settings: Settings): List<Profile> =
-    all.filter { it.id !in settings.excluded && !it.isCisco }.filter {
+    all.filter { it.id !in settings.excluded && !it.isCisco && !it.hasTunnel }.filter {
         when (settings.transport) {
             TransportMode.AUTO -> true
             TransportMode.TCP -> "tcp" in it.transports()

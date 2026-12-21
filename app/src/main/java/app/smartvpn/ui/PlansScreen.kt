@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import android.widget.Toast
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import app.smartvpn.data.hasTunnel
 import app.smartvpn.data.isCisco
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -249,7 +250,7 @@ fun PlansScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Paste links, import from the clipboard, scan a QR code or pick files. Supported: VLESS, VMess, Trojan, " +
-                            "Shadowsocks, Hysteria2, WireGuard .conf, OpenVPN .ovpn, AnyConnect links and subscription URLs.",
+                            "Shadowsocks, Hysteria2, WireGuard .conf, OpenVPN .ovpn, SSH, dnstt and Soar DNS tunnels, AnyConnect links and subscription URLs.",
                         color = LocalPalette.current.muted,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center,
@@ -563,15 +564,21 @@ private fun InfoDialog(
                 InfoLine("ID", profile.id)
                 InfoLine("Protocol", profile.protocol.uppercase())
                 InfoLine("Name", profile.name)
-                InfoLine("Server address", host)
-                InfoLine("Port", port)
+                if (profile.tunnel != null) {
+                    val t = profile.tunnel
+                    InfoLine("Tunnel domain", (t["domain"] ?: t["zone"])?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.orEmpty())
+                    InfoLine("Used by", "Picked by hand only, never by Smart Connect")
+                } else {
+                    InfoLine("Server address", host)
+                    InfoLine("Port", port)
+                }
                 InfoLine("Source", profile.source)
                 InfoLine("Connection status", status)
             }
         },
         confirmButton = {
             Row {
-                if (!profile.isOpenVpn && !profile.isCisco) TextButton(onClick = onPing) { Text("Ping") }
+                if (!profile.isOpenVpn && !profile.isCisco && !profile.hasTunnel) TextButton(onClick = onPing) { Text("Ping") }
                 TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                 TextButton(onClick = onDismiss) { Text("Close") }
             }

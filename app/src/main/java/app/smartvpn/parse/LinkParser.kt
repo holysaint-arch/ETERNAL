@@ -21,6 +21,8 @@ data class ParsedLink(
     val protocol: String,
     val outbound: JsonObject,
     val engine: String = "singbox",
+    /** Set for DNS-tunnel servers: the helper program and its settings (see Profile.tunnel). */
+    val tunnel: JsonObject? = null,
 )
 
 /**
@@ -41,6 +43,9 @@ object LinkParser {
             "ss" -> parseShadowsocks(link)
             "hysteria2", "hy2" -> parseHysteria2(link)
             "wireguard", "wg" -> WireGuardParser.parseLink(link)
+            "ssh" -> parseSsh(link)
+            "dnstt" -> parseDnstt(link)
+            "soar" -> parseSoar(link)
             else -> throw ParseException("unsupported link type: $scheme")
         }
     }
@@ -468,7 +473,7 @@ object LinkParser {
         fun q(key: String): String? = query[key]
     }
 
-    private fun splitUrl(link: String, allowPortList: Boolean = false): Url {
+    private fun splitUrl(link: String, allowPortList: Boolean = false, defaultPort: Int? = null): Url {
         val schemeEnd = link.indexOf("://")
         var rest = link.substring(schemeEnd + 3)
 
@@ -493,14 +498,14 @@ object LinkParser {
             userInfo = rest.substring(0, at)
             rest = rest.substring(at + 1)
         }
-        val (host, port) = splitHostPort(rest, allowPortList)
+        val (host, port) = splitHostPort(rest, allowPortList, defaultPort)
         return Url(userInfo, host, port, parseQuery(queryString), fragment)
     }
 
-    private fun splitHostPort(value: String, allowPortList: Boolean = false): Pair<String, Int> {
+    private fun splitHostPort(value: String, allowPortList: Boolean = false, defaultPort: Int? = null): Pair<String, Int> {
         val v = value.trim()
         val host: String
-        val portText: String
+        var portText: String
         if (v.startsWith("[")) {
             val close = v.indexOf(']')
             if (close < 0) throw ParseException("bad IPv6 address")
@@ -508,10 +513,16 @@ object LinkParser {
             portText = v.substring(close + 1).removePrefix(":")
         } else {
             val colon = v.lastIndexOf(':')
-            if (colon < 0) throw ParseException("missing port")
-            host = v.substring(0, colon)
-            portText = v.substring(colon + 1)
+            if (colon < 0) {
+                if (defaultPort == null) throw ParseException("missing port")
+                host = v
+                portText = defaultPort.toString()
+            } else {
+                host = v.substring(0, colon)
+                portText = v.substring(colon + 1)
+            }
         }
+        if (portText.isEmpty() && defaultPort != null) portText = defaultPort.toString()
         if (host.isEmpty()) throw ParseException("missing server address")
         val digits = if (allowPortList) portText.takeWhile { it.isDigit() } else portText
         val port = digits.toIntOrNull() ?: throw ParseException("bad port '$portText'")
@@ -530,6 +541,187 @@ object LinkParser {
             map[key] = value
         }
         return map
+    }
+
+    // ------------------------------------------------------- SSH and DNS tunnels
+
+    private val hostNamePattern = Regex("""^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$""")
+    private val ipv4Pattern = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val hexKeyPattern = Regex("""^[0-9a-fA-F]{64}$""")
+
+    private fun isIpLiteral(host: String): Boolean {
+        if (ipv4Pattern.matches(host)) return host.split('.').all { it.toInt() in 0..255 }
+        return host.contains(':') && host.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+    }
+
+    /** An address with a port, where the address must be an IP (the helper programs cannot look up names on a phone). */
+    private fun ipHostPort(value: String, defaultPort: Int, what: String): String {
+        val (host, port) = try {
+            splitHostPort(value, false, defaultPort)
+        } catch (e: ParseException) {
+            throw ParseException("$what: ${e.message}")
+        }
+        if (!isIpLiteral(host)) throw ParseException("$what must be an IP address, for example 1.1.1.1:$defaultPort")
+        return if (host.contains(':')) "[$host]:$port" else "$host:$port"
+    }
+
+    /** User name and password from user:pass@host or the user= and pass= options. */
+    private fun userAndPassword(u: Url): Pair<String?, String?> {
+        var user = u.q("user")
+        var password = u.q("pass") ?: u.q("password")
+        val info = u.userInfo
+        if (info != null) {
+            val colon = info.indexOf(':')
+            if (colon >= 0) {
+                if (user == null) user = decode(info.substring(0, colon))
+                if (password == null) password = decode(info.substring(colon + 1))
+            } else if (user == null) {
+                user = decode(info)
+            }
+        }
+        return user?.takeIf { it.isNotEmpty() } to password?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun readPrivateKey(value: String, what: String): String {
+        val text = value.trim()
+        val pem = if (text.contains("PRIVATE KEY")) {
+            text.replace("\\n", "\n")
+        } else {
+            decodeBase64(text) ?: throw ParseException("$what: the key must be the private key text, or that text in base64")
+        }
+        if (!pem.contains("PRIVATE KEY")) throw ParseException("$what: that is not a private key")
+        return pem.trim() + "\n"
+    }
+
+    private fun sshOutbound(host: String, port: Int, u: Url, what: String): JsonObject {
+        val (userOrNull, passwordOrNull) = userAndPassword(u)
+        val user = userOrNull ?: throw ParseException("$what: missing user name")
+        val keyText = u.q("key")?.let { readPrivateKey(it, what) }
+        if (passwordOrNull == null && keyText == null) throw ParseException("$what: needs a password or a private key")
+        val passphrase = u.q("passphrase")?.takeIf { it.isNotEmpty() }
+        val hostKey = u.q("hostkey")?.trim()?.takeIf { it.isNotEmpty() }
+        return buildJsonObject {
+            put("type", "ssh")
+            put("server", host)
+            put("server_port", port)
+            put("user", user)
+            if (passwordOrNull != null) put("password", passwordOrNull)
+            if (keyText != null) {
+                put("private_key", keyText)
+                if (passphrase != null) put("private_key_passphrase", passphrase)
+            }
+            // Without a host key the server's identity is not checked.
+            if (hostKey != null) putJsonArray("host_key") { add(hostKey) }
+        }
+    }
+
+    private fun parseSsh(link: String): ParsedLink {
+        val u = splitUrl(link, defaultPort = 22)
+        return ParsedLink(displayName(u), "ssh", sshOutbound(u.host, u.port, u, "ssh"))
+    }
+
+    /** dnstt://user:pass@t.example.com?pubkey=HEX&udp=IP:53 (or doh= / dot=)&upstream=ssh|socks#Name */
+    private fun parseDnstt(link: String): ParsedLink {
+        val u = splitUrl(link, defaultPort = 1)
+        val domain = u.host.lowercase()
+        if (!hostNamePattern.matches(domain)) throw ParseException("dnstt: the tunnel domain looks wrong ('$domain')")
+        val pubkey = u.q("pubkey")?.trim()?.lowercase() ?: throw ParseException("dnstt: missing pubkey")
+        if (!hexKeyPattern.matches(pubkey)) throw ParseException("dnstt: the pubkey must be 64 hex characters")
+
+        val given = listOfNotNull(
+            u.q("udp")?.let { "udp" to it },
+            u.q("doh")?.let { "doh" to it },
+            u.q("dot")?.let { "dot" to it },
+        )
+        if (given.size != 1) throw ParseException("dnstt: give exactly one resolver (udp=, doh= or dot=)")
+        val (mode, raw) = given[0]
+        val resolver = when (mode) {
+            "udp" -> ipHostPort(raw, 53, "dnstt resolver")
+            "dot" -> ipHostPort(raw, 853, "dnstt resolver")
+            else -> {
+                if (!raw.startsWith("https://")) throw ParseException("dnstt: doh must be an https:// address")
+                val hostPart = raw.removePrefix("https://").substringBefore('/').substringBefore('?')
+                ipHostPort(hostPart, 443, "dnstt resolver")
+                raw
+            }
+        }
+
+        val outbound = when ((u.q("upstream") ?: "ssh").lowercase()) {
+            "ssh" -> sshOutbound("127.0.0.1", 1, u, "dnstt")
+            "socks" -> {
+                val (user, password) = userAndPassword(u)
+                buildJsonObject {
+                    put("type", "socks")
+                    put("server", "127.0.0.1")
+                    put("server_port", 1)
+                    put("version", "5")
+                    if (user != null && password != null) {
+                        put("username", user)
+                        put("password", password)
+                    }
+                }
+            }
+            else -> throw ParseException("dnstt: upstream must be ssh or socks")
+        }
+        val tunnel = buildJsonObject {
+            put("kind", "dnstt")
+            put("domain", domain)
+            put("pubkey", pubkey)
+            put("mode", mode)
+            put("resolver", resolver)
+        }
+        return ParsedLink(u.fragment.ifEmpty { domain }, "dnstt", outbound, tunnel = tunnel)
+    }
+
+    /** soar://t.example.com?key=HEX_OR_BASE64&resolvers=IP:53,IP:53&discovery=IR#Name */
+    private fun parseSoar(link: String): ParsedLink {
+        val u = splitUrl(link, defaultPort = 1)
+        val zone = u.host.lowercase()
+        if (!hostNamePattern.matches(zone)) throw ParseException("soar: the tunnel domain looks wrong ('$zone')")
+        val key = u.q("key")?.trim() ?: throw ParseException("soar: missing key")
+        if (decodeKey32(key) == null) throw ParseException("soar: the key must be 32 bytes, written in hex or base64")
+        val resolvers = (u.q("resolvers") ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            .map { ipHostPort(it, 53, "soar resolver") }
+        val discovery = (u.q("discovery") ?: "").trim().uppercase()
+        if (discovery.isNotEmpty() && !Regex("^[A-Z]{2}$").matches(discovery)) {
+            throw ParseException("soar: discovery must be a two-letter country code, for example IR")
+        }
+        if (resolvers.isEmpty() && discovery.isEmpty()) throw ParseException("soar: give resolvers=IP:53,... or discovery=<country code>")
+
+        // The helper offers a password-protected local SOCKS5 proxy; the real port and password are set when it starts.
+        val outbound = buildJsonObject {
+            put("type", "socks")
+            put("server", "127.0.0.1")
+            put("server_port", 1)
+            put("version", "5")
+            put("username", "x")
+            put("password", "x")
+        }
+        val tunnel = buildJsonObject {
+            put("kind", "soar")
+            put("zone", zone)
+            put("key", key)
+            putJsonArray("resolvers") { resolvers.forEach { add(it) } }
+            put("discovery", discovery)
+        }
+        return ParsedLink(u.fragment.ifEmpty { zone }, "soar", outbound, tunnel = tunnel)
+    }
+
+    /** A 32-byte key written as 64 hex characters or as base64. */
+    fun decodeKey32(value: String): ByteArray? {
+        val v = value.trim()
+        if (hexKeyPattern.matches(v)) return ByteArray(32) { v.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val body = v.trimEnd('=')
+        val padded = body + "=".repeat((4 - body.length % 4) % 4)
+        for (decoder in listOf(Base64.getDecoder(), Base64.getUrlDecoder())) {
+            try {
+                val raw = decoder.decode(padded)
+                if (raw.size == 32) return raw
+            } catch (e: IllegalArgumentException) {
+                // try the next alphabet
+            }
+        }
+        return null
     }
 
     private fun displayName(u: Url): String = u.fragment.ifEmpty { "${u.host}:${u.port}" }

@@ -35,6 +35,7 @@ import app.smartvpn.data.UserPrefs
 import app.smartvpn.core.NetOptions
 import app.smartvpn.data.NetworkMemory
 import app.smartvpn.data.isOpenVpn
+import app.smartvpn.data.hasTunnel
 import app.smartvpn.data.isCisco
 import app.smartvpn.data.usableProfiles
 import app.smartvpn.data.Profile
@@ -99,6 +100,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
         private const val CHANNEL_ID = "vpn_status"
         private const val NOTIFICATION_ID = 1
         private const val PROBE_TIMEOUT_MS = 6000L
+        /** DNS tunnels are slow: one request can take many seconds, so their health checks wait longer. */
+        private const val TUNNEL_PROBE_TIMEOUT_MS = 25_000L
         private const val OUTAGE_POLL_MS = 5_000L
         private const val OUTAGE_WAIT_CAP_MS = 120_000L
         private val ANSI = Regex("\u001B\\[[0-9;]*m")
@@ -150,6 +153,35 @@ class SmartVpnService : VpnService(), PlatformInterface {
     // Battery: while the screen is off nobody is looking at speed numbers or the status, so background work slows down
     // or stops, and everything wakes up at once when the screen turns on.
     private val statsWake = Channel<Unit>(Channel.CONFLATED)
+
+    /** The running DNS-tunnel helper (dnstt or Soar), when the picked server uses one. */
+    @Volatile private var helper: TunnelHelper? = null
+    private fun stopHelper() {
+        val h = helper
+        helper = null
+        h?.stop()
+    }
+
+    private fun probeTimeout(profile: Profile) = if (profile.tunnel != null) TUNNEL_PROBE_TIMEOUT_MS else PROBE_TIMEOUT_MS
+
+    /** Starts the helper for a DNS-tunnel server and returns the profile pointing at it. */
+    private suspend fun startTunnel(profile: Profile): Profile {
+        val tunnel = profile.tunnel ?: return profile
+        stopHelper()
+        VpnStatus.set(VpnState.Connecting("Starting the ${profile.protocol.uppercase()} tunnel"))
+        updateNotification("Starting the tunnel...")
+        val started = TunnelHelper.start(this, tunnel, freePort())
+        helper = started
+        val patch = buildMap<String, kotlinx.serialization.json.JsonElement> {
+            put("server", kotlinx.serialization.json.JsonPrimitive("127.0.0.1"))
+            put("server_port", kotlinx.serialization.json.JsonPrimitive(started.port))
+            if (started.socksUser != null && started.socksPass != null) {
+                put("username", kotlinx.serialization.json.JsonPrimitive(started.socksUser))
+                put("password", kotlinx.serialization.json.JsonPrimitive(started.socksPass))
+            }
+        }
+        return profile.copy(outbound = kotlinx.serialization.json.JsonObject(profile.outbound + patch))
+    }
     private val ovpnEvents = Channel<Unit>(Channel.CONFLATED)
     private fun screenOn(): Boolean = getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
     private val screenReceiver = object : android.content.BroadcastReceiver() {
@@ -363,6 +395,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 share = ShareSettings.state.value.takeIf { it.enabled && withTun }
                     ?.let { ShareProxy(it.port, it.user, it.pass) },
                 net = UserPrefs.state.value.let { NetOptions(it.dnsAddress(), it.dnsStrategy()) },
+                excludePackage = if (helper != null) packageName else null,
             )
             val service = Libbox.newService(config, this)
             synchronized(boxLock) { box = service }
@@ -385,7 +418,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val host = (profile.outbound["server"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return emptyList()
         val port = (profile.outbound["server_port"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: return emptyList()
         val isIp = host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
-        return if (isIp) listOf(host to port) else emptyList()
+        // A DNS-tunnel server is this phone's own helper (127.x), not a machine to test from outside.
+        return if (isIp && !host.startsWith("127.")) listOf(host to port) else emptyList()
     }
 
     /**
@@ -575,10 +609,20 @@ class SmartVpnService : VpnService(), PlatformInterface {
         smart: Boolean,
         timeLeftMs: Long,
     ): SessionEnd {
-        val list = withContext(Dispatchers.IO) { prepareEntries(pool) }
-        if (list.isEmpty()) return SessionEnd.NO_SERVER
+        val ready = try {
+            pool.map { if (it.tunnel != null) startTunnel(it) else it }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            stopHelper()
+            throw e
+        } catch (e: Exception) {
+            VpnStatus.log("Could not start the tunnel: ${e.message ?: e.javaClass.simpleName}")
+            stopHelper()
+            return SessionEnd.NO_SERVER
+        }
+        val list = withContext(Dispatchers.IO) { prepareEntries(ready) }
+        if (list.isEmpty()) { stopHelper(); return SessionEnd.NO_SERVER }
         val fixed = if (smart) null else list.firstOrNull { it.profile.id == selectedId }
-        if (!smart && fixed == null) return SessionEnd.NO_SERVER
+        if (!smart && fixed == null) { stopHelper(); return SessionEnd.NO_SERVER }
         val remembered = NetworkMemory.order(networkKey, list.map { it.profile })
             .firstOrNull()?.let { p -> list.first { it.profile.id == p.id } }
         val start = fixed ?: remembered ?: list.first()
@@ -612,11 +656,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
      * the round trip as soon as it works, so the app turns "Connected" again within a moment. Gives up after
      * [maxMs] (or when the network disappears again); the normal, slower checks take over.
      */
-    private suspend fun quickRecover(proxy: LocalProxy, maxMs: Long = 20_000L): Long? {
-        val end = SystemClock.elapsedRealtime() + maxMs
+    private suspend fun quickRecover(proxy: LocalProxy, slow: Boolean = false): Long? {
+        val end = SystemClock.elapsedRealtime() + if (slow) 60_000L else 20_000L
         while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < end) {
             if (noNetwork()) return null
-            val ms = withContext(Dispatchers.IO) { Prober.probe(proxy, 2_000L, 2_500L) }
+            val ms = withContext(Dispatchers.IO) { if (slow) Prober.probe(proxy, 10_000L, 11_000L) else Prober.probe(proxy, 2_000L, 2_500L) }
             if (ms != null) return ms
             delay(500)
         }
@@ -654,7 +698,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 val quickProxy = local ?: return
                 VpnStatus.set(VpnState.Connecting("Reconnecting"))
                 updateNotification("Reconnecting...")
-                val back = quickRecover(quickProxy)
+                val back = quickRecover(quickProxy, current.profile.tunnel != null)
                 if (back != null) {
                     failures = 0
                     gaveUpWaiting = false
@@ -681,7 +725,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
             }
 
             val proxy = local ?: return
-            val latency = withContext(Dispatchers.IO) { Prober.probe(proxy, PROBE_TIMEOUT_MS) }
+            val probeMs = probeTimeout(current.profile)
+            val latency = withContext(Dispatchers.IO) {
+                Prober.probe(proxy, probeMs, if (current.profile.tunnel != null) probeMs else Long.MAX_VALUE)
+            }
             if (latency != null) {
                 failures = 0
                 gaveUpWaiting = false
@@ -981,7 +1028,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val proxy = local ?: return null
         return try {
             api.select(entry.tag)
-            val latency = Prober.probe(proxy, PROBE_TIMEOUT_MS)
+            val limit = probeTimeout(entry.profile)
+            val latency = Prober.probe(proxy, limit, if (entry.profile.tunnel != null) limit else Long.MAX_VALUE)
             if (latency == null) VpnStatus.log("No traffic through ${entry.profile.name}")
             latency
         } catch (e: Exception) {
@@ -1033,7 +1081,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         mainJob = scope.launch {
             previous?.cancelAndJoin()
             withContext(Dispatchers.IO) { stopBox() }
-            val all = ProfileStore.profiles.value.filter { !it.isOpenVpn && !it.isCisco && (ids == null || it.id in ids) }
+            val all = ProfileStore.profiles.value.filter { !it.isOpenVpn && !it.isCisco && !it.hasTunnel && (ids == null || it.id in ids) }
             if (all.isEmpty()) {
                 leaveForeground()
                 return@launch
@@ -1112,6 +1160,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
     private fun stopBox() {
         statsJob?.cancel()
+        stopHelper()
         ipJob?.cancel()
         ovpn?.let {
             try { it.stop() } catch (e: Exception) { }

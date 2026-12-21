@@ -143,6 +143,7 @@ object ConfigBuilder {
         logLevel: String = "warn",
         share: ShareProxy? = null,
         net: NetOptions = NetOptions(),
+        excludePackage: String? = null,
     ): String {
         require(servers.isNotEmpty()) { "no servers" }
         val outbounds = servers.filter { !it.isEndpoint }
@@ -155,7 +156,7 @@ object ConfigBuilder {
                 put("timestamp", true)
             }
             put("dns", dnsBlock(net))
-            putJsonArray("inbounds") { inboundItems(withTun, local, share).forEach { add(it) } }
+            putJsonArray("inbounds") { inboundItems(withTun, local, share, excludePackage).forEach { add(it) } }
 
             putJsonArray("outbounds") {
                 outbounds.forEach { add(JsonObject(it.json + ("tag" to JsonPrimitive(it.tag)))) }
@@ -211,7 +212,7 @@ object ConfigBuilder {
         put("strategy", net.strategy)
     }
 
-    private fun inboundItems(withTun: Boolean, local: LocalProxy, share: ShareProxy?): List<JsonObject> = buildList {
+    private fun inboundItems(withTun: Boolean, local: LocalProxy, share: ShareProxy?, excludePackage: String? = null): List<JsonObject> = buildList {
         if (withTun) {
             add(
                 buildJsonObject {
@@ -224,6 +225,8 @@ object ConfigBuilder {
                     put("mtu", 9000)
                     put("auto_route", true)
                     put("stack", "mixed")
+                    // A DNS-tunnel helper runs as part of this app; its own traffic must not go into the tunnel it carries.
+                    if (excludePackage != null) putJsonArray("exclude_package") { add(excludePackage) }
                 },
             )
         }
