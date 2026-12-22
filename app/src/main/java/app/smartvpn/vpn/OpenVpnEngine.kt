@@ -119,26 +119,30 @@ class OpenVpnEngine(
         }
     }
 
-    /** [fast]: the network is gone, so there is nobody to say goodbye to. End the program at once instead of waiting for it. */
+    /**
+     * Ends the OpenVPN program. [fast]: the network is gone, so there is nobody to say goodbye to.
+     * The program is always killed for real in the end and we wait until it is gone: a program that is still half alive
+     * (stuck waiting for a DNS answer) keeps the old VPN interface open, and that blocks the next connection.
+     */
     fun stop(fast: Boolean = false) {
         stopping = true
-        if (fast) {
-            try { process?.destroy() } catch (e: Exception) { }
-            cleanup()
-            ended = true
-            return
-        }
-        try {
-            write("signal SIGINT\n")
-        } catch (e: Exception) {
-            // not connected to the management socket
-        }
         val p = process
+        if (!fast) {
+            try {
+                write("signal SIGINT\n")
+            } catch (e: Exception) {
+                // not connected to the management socket
+            }
+            if (p != null) {
+                try { p.waitFor(400, TimeUnit.MILLISECONDS) } catch (e: Exception) { }
+            }
+        }
         if (p != null) {
             try {
-                if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) p.destroy()
+                if (p.isAlive) p.destroyForcibly()
+                p.waitFor(1000, TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
-                p.destroy()
+                // already gone
             }
         }
         cleanup()

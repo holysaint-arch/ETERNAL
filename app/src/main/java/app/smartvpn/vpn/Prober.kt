@@ -39,22 +39,50 @@ object Prober {
         "https://cp.cloudflare.com/generate_204",
     )
 
-    /** Returns the round-trip time in milliseconds, or null if nothing got through. */
+    /**
+     * Returns the round-trip time in milliseconds, or null if nothing got through.
+     * Every test address is asked at the same moment and the first answer wins, so one blocked or slow address
+     * (a common case) no longer adds its whole timeout before the next one is tried.
+     */
     fun probe(local: LocalProxy?, timeoutMs: Long = 7000, budgetMs: Long = Long.MAX_VALUE): Long? {
         val client = clientThrough(local, timeoutMs)
-        val deadline = if (budgetMs == Long.MAX_VALUE) Long.MAX_VALUE else SystemClock.elapsedRealtime() + budgetMs
-
-        for (url in urls) {
-            if (SystemClock.elapsedRealtime() >= deadline) break
-            val started = SystemClock.elapsedRealtime()
-            try {
-                val request = Request.Builder().url(url).header("Cache-Control", "no-cache").build()
-                client.newCall(request).execute().use { response ->
-                    if (response.code == 204) {
-                        return SystemClock.elapsedRealtime() - started
-                    }
+        val started = SystemClock.elapsedRealtime()
+        val bounded = budgetMs != Long.MAX_VALUE
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(urls.size)
+        val done = java.util.concurrent.ExecutorCompletionService<Long?>(pool)
+        try {
+            for (url in urls) done.submit<Long?> { tryOne(client, url) }
+            var left = urls.size
+            while (left > 0) {
+                val finished = if (bounded) {
+                    val wait = budgetMs - (SystemClock.elapsedRealtime() - started)
+                    if (wait <= 0) return null
+                    done.poll(wait, TimeUnit.MILLISECONDS) ?: return null
+                } else {
+                    done.take()
                 }
-            } catch (e: Exception) {
+                left--
+                val ms = try { finished.get() } catch (e: Exception) { null }
+                if (ms != null) return ms
+            }
+            return null
+        } catch (e: InterruptedException) {
+            return null
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun tryOne(client: OkHttpClient, url: String): Long? {
+        val started = SystemClock.elapsedRealtime()
+        try {
+            val request = Request.Builder().url(url).header("Cache-Control", "no-cache").build()
+            client.newCall(request).execute().use { response ->
+                if (response.code == 204) return SystemClock.elapsedRealtime() - started
+            }
+        } catch (e: Exception) {
+            // A request that lost the race is cancelled on purpose; only a real failure is worth a log line.
+            if (!Thread.currentThread().isInterrupted) {
                 val site = url.substringAfter("://").substringBefore('/')
                 VpnStatus.log("probe failed ($site): ${e.javaClass.simpleName}")
             }
