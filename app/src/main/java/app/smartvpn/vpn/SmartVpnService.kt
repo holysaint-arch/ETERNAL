@@ -434,6 +434,59 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     /**
+     * A network is ready for a connection when it has a usable IP address and a default route. "Available" and the
+     * INTERNET capability alone are not enough: right after a network appears it may have neither yet, and a connection
+     * started then fails at once with "Network is unreachable". VALIDATED is deliberately not required (Android needs
+     * seconds to validate, and some working networks never are).
+     */
+    private fun isPathReady(network: Network): Boolean {
+        val properties = connectivity.getLinkProperties(network) ?: return false
+        val hasAddress = properties.linkAddresses.any {
+            val a = it.address
+            !a.isLoopbackAddress && !a.isLinkLocalAddress && !a.isAnyLocalAddress
+        }
+        return hasAddress && properties.routes.any { it.isDefaultRoute }
+    }
+
+    private fun pathReady(): Boolean = pickBestNetwork()?.let { isPathReady(it) } == true
+
+    /**
+     * Waits (without a fixed delay) until some network can really carry a connection. If a network exists but never
+     * becomes ready, gives up after [readyWaitMs] and returns false so the caller still tries, as before.
+     */
+    private suspend fun awaitPathReady(readyWaitMs: Long = 5_000L): Boolean {
+        if (noNetwork()) awaitNetwork(0)
+        if (pathReady()) {
+            stage("LinkProperties ready (already)")
+            return true
+        }
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { if (pathReady()) gate.complete(Unit) }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (pathReady()) gate.complete(Unit)
+            }
+        }
+        connectivity.registerNetworkCallback(request, callback)
+        try {
+            if (pathReady() || withTimeoutOrNull(readyWaitMs) { gate.await() } != null) {
+                val best = pickBestNetwork()
+                val name = best?.let { connectivity.getLinkProperties(it)?.interfaceName }
+                stage("LinkProperties ready on ${name ?: "?"}: IP address and default route present")
+                return true
+            }
+            stage("LinkProperties not ready after $readyWaitMs ms (no IP address or default route), trying anyway")
+            return false
+        } finally {
+            try { connectivity.unregisterNetworkCallback(callback) } catch (e: Exception) { }
+        }
+    }
+
+    /**
      * True when a plain connection outside the tunnel succeeds on the real network. Used only after the VPN check failed,
      * to tell "the internet is down" (wait) from "this server is down" (switch). Several targets, so one blocked
      * address cannot make the internet look down.
@@ -831,7 +884,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 protectSocket = { protect(it) },
                 onBytes = { down, up -> onOvpnBytes(down, up) },
                 onReconnecting = { ovpnEvents.trySend(Unit) },
-                onState = { stage("OpenVPN state $it") },
+                onState = { state ->
+                    when (state) {
+                        "TCP_CONNECT" -> { tcpAttempts++; stage("TCP connection attempt #$tcpAttempts") }
+                        "WAIT" -> stage("TCP connected, waiting for the server's first answer")
+                        "CONNECTED" -> stage("OpenVPN CONNECTED")
+                        else -> stage("OpenVPN state $state")
+                    }
+                },
             )
             ovpn = engine
             lastOvpnBytes = null
@@ -885,6 +945,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         val now = SystemClock.elapsedRealtime()
                         if (netLostAt == 0L) netLostAt = now
                         netBackAt = now
+                        tcpAttempts = 0
                         stage("network available")
                     }
                     ovpnEvents.trySend(Unit)
@@ -936,11 +997,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                         updateNotification("Waiting for the internet...")
-                        awaitNetwork(100)
+                        awaitPathReady()
                         stage("a network is back, OpenVPN link is ${if (engine.reconnecting) "known to be down" else "not reported down"}")
                         if (engine.reconnecting && !nudged) {
                             nudged = true
-                            stage("telling OpenVPN to reconnect now")
+                            stage("reconnectNow requested")
                             engine.reconnectNow()
                         }
                         // The same OpenVPN program is still alive and retrying, with its tunnel open. Let it finish
@@ -968,8 +1029,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
                     }
                     val now = NetworkKey.current(this)
                     if (now != liveKey && now != "offline" && !now.endsWith("unknown") && !liveKey.endsWith("unknown")) {
+                        stage("the network changed (${liveKey.substringBefore(':')} to ${now.substringBefore(':')})")
+                        awaitPathReady()
                         if (engine.reconnecting && !nudged) {
                             nudged = true
+                            stage("reconnectNow requested")
                             engine.reconnectNow()
                         }
                         if (selfRecovered(engine, 10_000L)) {
@@ -1018,6 +1082,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                                 internetBackAt = at
                                 if (!nudged) {
                                     nudged = true
+                                    stage("reconnectNow requested (the internet works but OpenVPN is still retrying)")
                                     engine.reconnectNow()
                                 }
                             }
@@ -1141,6 +1206,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     // back it happened. Cleared when traffic through the tunnel is confirmed again.
     @Volatile private var netLostAt = 0L
     @Volatile private var netBackAt = 0L
+    @Volatile private var tcpAttempts = 0
     private fun stage(text: String) {
         val now = SystemClock.elapsedRealtime()
         val tag = when {
@@ -1150,7 +1216,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
         VpnStatus.log("[$tag] $text")
     }
-    private fun outageOver() { netLostAt = 0L; netBackAt = 0L }
+    private fun outageOver() { netLostAt = 0L; netBackAt = 0L; tcpAttempts = 0 }
 
     private fun onOvpnBytes(down: Long, up: Long) {
         ovpnBytesTotal = down + up
