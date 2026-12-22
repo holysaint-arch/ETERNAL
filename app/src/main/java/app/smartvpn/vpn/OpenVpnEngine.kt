@@ -69,8 +69,71 @@ class OpenVpnEngine(
     private fun text(key: String): String = (profile.outbound[key] as? JsonPrimitive)?.content.orEmpty()
 
     companion object {
+        /** Last good answers for server names, so a reconnect never has to wait for a DNS lookup. */
+        private val resolved = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+        private val remoteLine = Regex("""^\s*remote\s+(\S+)\s+(\d+)(\s+\S+)?\s*$""")
+        private val ipLiteral = Regex("""^[0-9.]+$|^[0-9a-fA-F:]+$""")
+
         fun isAvailable(context: Context): Boolean =
             File(context.applicationInfo.nativeLibraryDir, "libovpnexec.so").exists()
+    }
+
+    /** Looks the name up with a short limit; falls back to the last good answer. Empty when neither exists. */
+    private fun lookup(host: String): List<String> {
+        val found = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+        val worker = Thread {
+            try {
+                found.set(
+                    java.net.InetAddress.getAllByName(host)
+                        .filterIsInstance<java.net.Inet4Address>()
+                        .mapNotNull { it.hostAddress }
+                        .distinct()
+                        .take(6),
+                )
+            } catch (e: Exception) {
+                // no answer: the last good one is used below
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        worker.join(2_500)
+        val fresh = found.get()
+        if (fresh.isNotEmpty()) {
+            resolved[host] = fresh
+            return fresh
+        }
+        return resolved[host].orEmpty()
+    }
+
+    /**
+     * Replaces each "remote <name> <port>" by the addresses behind the name. OpenVPN then never asks DNS while it
+     * reconnects (that lookup is what stalled for seconds right after the internet came back). Names that cannot
+     * be resolved stay as they are.
+     */
+    private fun withResolvedRemotes(config: String): String {
+        val out = StringBuilder()
+        for (raw in config.split("\n")) {
+            val line = raw.trimEnd('\r')
+            val match = remoteLine.matchEntire(line)
+            val host = match?.groupValues?.get(1)
+            val proto = match?.groupValues?.get(3).orEmpty()
+            if (match == null || host == null || ipLiteral.matches(host) || proto.contains("6")) {
+                out.append(line).append('\n')
+                continue
+            }
+            val addresses = lookup(host)
+            if (addresses.isEmpty()) {
+                out.append(line).append('\n')
+            } else {
+                for (address in addresses) out.append("remote $address ${match.groupValues[2]}$proto\n")
+            }
+        }
+        return out.toString()
+    }
+
+    /** Tells OpenVPN to try the server again right now instead of waiting for its own retry timer. */
+    fun reconnectNow() {
+        try { write("signal SIGUSR1\n") } catch (e: Exception) { /* the control link is closed */ }
     }
 
     fun start() {
@@ -99,7 +162,7 @@ class OpenVpnEngine(
                 append("connect-retry 1 5\n")
                 append("resolv-retry 60\n")
                 append("dev tun\n")
-                append(text("config"))
+                append(withResolvedRemotes(text("config")))
             }
 
             val builder = ProcessBuilder(listOf(exe.absolutePath, "--config", "stdin"))
