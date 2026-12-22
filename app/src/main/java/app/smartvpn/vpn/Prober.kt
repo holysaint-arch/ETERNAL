@@ -51,7 +51,7 @@ object Prober {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(urls.size)
         val done = java.util.concurrent.ExecutorCompletionService<Long?>(pool)
         try {
-            for (url in urls) done.submit<Long?> { tryOne(client, url) }
+            for (url in urls) done.submit(java.util.concurrent.Callable<Long?> { tryOne(client, url) })
             var left = urls.size
             while (left > 0) {
                 val finished = if (bounded) {

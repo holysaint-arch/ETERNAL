@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
     private fun startVpn(profileId: String?) {
         val intent = Intent(this, SmartVpnService::class.java).setAction(SmartVpnService.ACTION_CONNECT)
         if (profileId != null) intent.putExtra(SmartVpnService.EXTRA_PROFILE_ID, profileId)
+        // Show "Connecting" in the same frame as the tap; the service takes a moment to start.
+        VpnStatus.set(VpnState.Connecting("Connecting"))
         ContextCompat.startForegroundService(this, intent)
     }
 

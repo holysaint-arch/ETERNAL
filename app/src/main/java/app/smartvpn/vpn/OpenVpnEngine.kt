@@ -212,6 +212,11 @@ class OpenVpnEngine(
         }
     }
 
+    /** How often OpenVPN reports traffic totals. 0 switches the reports off (screen off: nobody reads them). */
+    fun setByteCount(seconds: Int) {
+        try { write("bytecount $seconds\n") } catch (e: Exception) { /* the control link is closed, nothing to tell */ }
+    }
+
     @Synchronized
     private fun write(text: String) {
         val s = socket ?: return
@@ -229,7 +234,7 @@ class OpenVpnEngine(
         val command = parts[0]
         val argument = parts.getOrElse(1) { "" }
         when (command) {
-            "HOLD" -> write("hold release\nbytecount 2\nstate on\n")
+            "HOLD" -> write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
             "PASSWORD" -> handlePassword(argument)
             "NEED-OK" -> handleNeedOk(argument)
             "BYTECOUNT" -> {
@@ -242,7 +247,7 @@ class OpenVpnEngine(
                 val v = argument.split(",", limit = 3)
                 val state = v.getOrNull(1) ?: return
                 VpnStatus.log("OpenVPN: $state ${v.getOrNull(2).orEmpty()}".trim())
-                if (state == "CONNECTED") { connected = true; reconnecting = false }
+                if (state == "CONNECTED") { val wasDown = reconnecting; connected = true; reconnecting = false; if (wasDown) onReconnecting() }
                 if (state == "RECONNECTING" && connected) { reconnecting = true; onReconnecting() }
                 if (state == "EXITING") ended = true
                 if (state == "AUTH_FAILED" && failure == null) failure = "Wrong username or password"

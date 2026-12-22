@@ -188,6 +188,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
     private fun screenOn(): Boolean = getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            // Screen off: nobody reads the speed, so OpenVPN stops reporting it (no wake-ups, no notification posts).
+            val seconds = if (intent?.action == Intent.ACTION_SCREEN_OFF) 0 else 2
+            ovpn?.let { engine -> scope.launch(Dispatchers.IO) { engine.setByteCount(seconds) } }
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) return
             statsWake.trySend(Unit)
             ovpnEvents.trySend(Unit)
             wake.trySend(Wake.CHECK)
@@ -206,7 +210,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         UserPrefs.init(this)
         app.smartvpn.data.SessionHistory.start(this)
         createChannel()
-        val screenFilter = android.content.IntentFilter(Intent.ACTION_SCREEN_ON)
+        val screenFilter = android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, screenFilter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(screenReceiver, screenFilter)
     }
@@ -314,6 +318,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
         lastSelectedId = selectedId
         ConnectIntent.setProfile(this, selectedId)
         ConnectIntent.setWanted(this, true)
+        // Answer the tap at once; the steps below take a moment to start.
+        VpnStatus.set(VpnState.Connecting("Connecting"))
         val previous = mainJob
         mainJob = scope.launch {
             previous?.cancelAndJoin()
@@ -326,6 +332,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     private fun pause() {
         wantConnected = false
         ConnectIntent.setWanted(this, false)
+        VpnStatus.set(VpnState.Paused)
         val previous = mainJob
         mainJob = scope.launch {
             previous?.cancelAndJoin()
@@ -341,6 +348,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     private fun disconnect() {
         wantConnected = false
         ConnectIntent.setWanted(this, false)
+        VpnStatus.set(VpnState.Disconnected)
         val previous = mainJob
         mainJob = scope.launch {
             previous?.cancelAndJoin()
@@ -690,7 +698,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 VpnStatus.log("Network is back, checking the connection")
                 recoverNow = true
             } else {
-                reason = withTimeoutOrNull(if (failures > 0) 4_000L else if (screenOn()) 20_000L else 120_000L) { wake.receive() }
+                reason = withTimeoutOrNull(if (failures > 0) 4_000L else if (screenOn()) 45_000L else 600_000L) { wake.receive() }
                 // The internet went away while we slept: no check can work, the top of the loop handles it.
                 if (reason != null && noNetwork()) continue
                 if (reason == Wake.NETWORK) recoverNow = true
@@ -881,11 +889,18 @@ class SmartVpnService : VpnService(), PlatformInterface {
             try {
                 while (currentCoroutineContext().isActive) {
                     if (!pendingEvent) {
+                        // Network changes and OpenVPN's own "link dropped" report wake this loop at once, so the
+                        // timers below only back them up and can be long (every wake-up costs battery).
+                        val downFor = if (reconnectingSince == 0L) 0L else SystemClock.elapsedRealtime() - reconnectingSince
                         val wait = when {
-                            engine.reconnecting -> if (screenOn()) 1_000L else 3_000L
+                            engine.reconnecting -> when {
+                                downFor < 30_000L -> if (screenOn()) 1_000L else 3_000L
+                                downFor < 300_000L -> 5_000L
+                                else -> 15_000L
+                            }
                             failures > 0 -> 5_000L
-                            screenOn() -> 15_000L
-                            else -> 90_000L
+                            screenOn() -> 45_000L
+                            else -> 1_800_000L
                         }
                         withTimeoutOrNull(wait) { ovpnEvents.receive() }
                     }
@@ -993,6 +1008,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     private var lastOvpnBytes: Triple<Long, Long, Long>? = null
+    private var lastOvpnNotifyAt = 0L
 
     private fun onOvpnBytes(down: Long, up: Long) {
         val now = SystemClock.elapsedRealtime()
@@ -1006,7 +1022,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
         lastOvpnBytes = Triple(down, up, now)
         VpnStatus.setTraffic(Traffic(upSpeed, downSpeed, up, down))
-        if (VpnStatus.state.value is VpnState.Connected) updateNotification(null)
+        // Every post wakes the system UI, so the notification is refreshed at most every 5 seconds.
+        if (now - lastOvpnNotifyAt >= 5_000L && VpnStatus.state.value is VpnState.Connected) {
+            lastOvpnNotifyAt = now
+            updateNotification(null)
+        }
     }
 
     /** Pings every server at once, then takes the fastest one that really carries traffic. */
