@@ -886,6 +886,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
             connectivity.registerNetworkCallback(netRequest, netCallback)
             var pendingEvent = false
             var reconnectingSince = 0L
+            var internetBackAt = 0L
+            var liveKey = networkKey
             try {
                 while (currentCoroutineContext().isActive) {
                     if (!pendingEvent) {
@@ -910,12 +912,30 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                         updateNotification("Waiting for the internet...")
                         awaitNetwork(100)
+                        // The same OpenVPN program is still alive and retrying, with its tunnel open. Let it finish
+                        // the job: a fresh program has to start, resolve and log in again, which is much slower.
+                        if (selfRecovered(engine, 10_000L)) {
+                            VpnStatus.log("OpenVPN reconnected by itself")
+                            liveKey = NetworkKey.current(this)
+                            reconnectingSince = 0L
+                            internetBackAt = 0L
+                            pendingEvent = true
+                            continue
+                        }
                         VpnStatus.log("Network is back, restarting OpenVPN on it")
                         networkProblem = true
                         break
                     }
                     val now = NetworkKey.current(this)
-                    if (now != networkKey && now != "offline" && !now.endsWith("unknown") && !networkKey.endsWith("unknown")) {
+                    if (now != liveKey && now != "offline" && !now.endsWith("unknown") && !liveKey.endsWith("unknown")) {
+                        if (selfRecovered(engine, 10_000L)) {
+                            VpnStatus.log("OpenVPN reconnected by itself")
+                            liveKey = now
+                            reconnectingSince = 0L
+                            internetBackAt = 0L
+                            pendingEvent = true
+                            continue
+                        }
                         VpnStatus.log("The network changed, restarting OpenVPN on it")
                         networkProblem = true
                         break
@@ -938,19 +958,24 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         val check = waitOrNetworkEvent { directInternetUp(endpointsOf(profile)) }
                         if (check.interrupted) { pendingEvent = true; continue }
                         if (check.value == true) {
-                            // The internet works but OpenVPN is still retrying with its slowing timers: start it fresh.
-                            if (SystemClock.elapsedRealtime() - reconnectingSince >= 1_000L) {
-                                VpnStatus.log("The internet is back, restarting OpenVPN")
+                            // The internet works again. OpenVPN normally reconnects within a few seconds on its own and
+                            // keeps its tunnel; only if it has not by then is it started fresh.
+                            val at = SystemClock.elapsedRealtime()
+                            if (internetBackAt == 0L) internetBackAt = at
+                            if (at - internetBackAt >= 10_000L) {
+                                VpnStatus.log("The internet is back but OpenVPN did not reconnect, restarting it")
                                 networkProblem = true
                                 break
                             }
                         } else {
+                            internetBackAt = 0L
                             VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                             updateNotification("Waiting for the internet...")
                         }
                         continue
                     }
                     reconnectingSince = 0L
+                    internetBackAt = 0L
                     val probe = waitOrNetworkEvent { Prober.probe(null, PROBE_TIMEOUT_MS) }
                     if (probe.interrupted) { pendingEvent = true; continue }
                     val ms = probe.value
@@ -986,6 +1011,23 @@ class SmartVpnService : VpnService(), PlatformInterface {
             return SessionEnd.CONNECTED_THEN_LOST
         }
         return SessionEnd.NO_SERVER
+    }
+
+    /**
+     * True when OpenVPN, which already knows its link to the server is down, brings it back by itself within [ms].
+     * When it does not know (nothing was reported), this is false and the caller restarts it as before.
+     */
+    private suspend fun selfRecovered(engine: OpenVpnEngine, ms: Long): Boolean {
+        if (!engine.reconnecting) return false
+        val deadline = SystemClock.elapsedRealtime() + ms
+        while (currentCoroutineContext().isActive) {
+            val left = deadline - SystemClock.elapsedRealtime()
+            if (left <= 0L) return false
+            withTimeoutOrNull(minOf(left, 500L)) { ovpnEvents.receive() }
+            if (engine.ended || engine.failure != null) return false
+            if (!engine.reconnecting && engine.connected) return true
+        }
+        return false
     }
 
     private class Waited<T>(val value: T?, val interrupted: Boolean)
