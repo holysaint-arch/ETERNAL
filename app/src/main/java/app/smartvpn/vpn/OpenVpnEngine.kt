@@ -27,6 +27,7 @@ class OpenVpnEngine(
     private val protectSocket: (Int) -> Boolean,
     private val onBytes: (inBytes: Long, outBytes: Long) -> Unit,
     private val onReconnecting: () -> Unit = {},
+    private val onState: (String) -> Unit = {},
 ) {
     @Volatile
     var connected = false
@@ -310,6 +311,7 @@ class OpenVpnEngine(
                 val v = argument.split(",", limit = 3)
                 val state = v.getOrNull(1) ?: return
                 VpnStatus.log("OpenVPN: $state ${v.getOrNull(2).orEmpty()}".trim())
+                onState(state)
                 if (state == "CONNECTED") { val wasDown = reconnecting; connected = true; reconnecting = false; if (wasDown) onReconnecting() }
                 if (state == "RECONNECTING" && connected) { reconnecting = true; onReconnecting() }
                 if (state == "EXITING") ended = true
@@ -422,6 +424,14 @@ class OpenVpnEngine(
             }
             routes4.forEach { runCatching { b.addRoute(it.first, it.second) } }
             routes6.forEach { runCatching { b.addRoute(it.first, it.second) } }
+            if (ip6.isEmpty() && routes6.isEmpty()) {
+                // The server gives no IPv6. Capture IPv6 anyway so it dies inside the tunnel and cannot leave
+                // around the VPN (a site that shows "your IP" would otherwise show the real IPv6 address).
+                runCatching {
+                    b.addAddress("fdfe:dcba:9876::1", 126)
+                    b.addRoute("::", 0)
+                }
+            }
 
             val pfd = b.establish()
             if (pfd == null) {
@@ -429,6 +439,7 @@ class OpenVpnEngine(
                 write("needok 'OPENTUN' cancel\n")
                 return
             }
+            VpnStatus.log("Tunnel opened: ${ip4 ?: "no address"}/$prefix4, ${routes4.size} routes, ${dns.size} DNS")
             // Send the tunnel to OpenVPN together with the "ok" (the descriptor travels with this write).
             s.setFileDescriptorsForSend(arrayOf(pfd.fileDescriptor))
             write("needok 'OPENTUN' ok\n")
