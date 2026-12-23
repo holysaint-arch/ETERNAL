@@ -230,9 +230,30 @@ internal fun PingBadge(ping: Int?) {
 @Composable
 internal fun LogPanel(logs: List<String>, modifier: Modifier) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var preparing by remember { mutableStateOf(false) }
     Column(modifier = modifier) {
         Row {
             TextButton(onClick = { clipboard.setText(AnnotatedString(logs.joinToString("\n"))) }) { Text("Copy log") }
+            TextButton(
+                enabled = !preparing,
+                onClick = {
+                    preparing = true
+                    scope.launch {
+                        try {
+                            val file = DiagnosticShare.build(context)
+                            if (file == null) Toast.makeText(context, "There are no logs yet", Toast.LENGTH_SHORT).show()
+                            else DiagnosticShare.share(context, file)
+                        } catch (e: Exception) {
+                            app.smartvpn.vpn.DiagnosticLog.error("EXPORT", "Sharing the diagnostic log failed", e)
+                            Toast.makeText(context, "Could not prepare the log", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            preparing = false
+                        }
+                    }
+                },
+            ) { Text(if (preparing) "Preparing" else "Share log") }
             TextButton(onClick = { VpnStatus.clearLogs() }) { Text("Clear") }
         }
         Surface(
