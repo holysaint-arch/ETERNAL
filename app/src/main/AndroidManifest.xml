@@ -40,6 +40,17 @@
             android:windowSoftInputMode="stateAlwaysHidden" />
 
         <!-- Brings the VPN back after a reboot or an app update, only if the user had it on. -->
+        <!-- Lets the share sheet read one exported diagnostic file from the cache folder, nothing else. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.diagnostics"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/diagnostic_paths" />
+        </provider>
+
         <receiver
             android:name=".vpn.BootReceiver"
             android:exported="false">

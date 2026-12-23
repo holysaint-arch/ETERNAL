@@ -203,6 +203,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLog.init(this)
         connectivity = getSystemService(ConnectivityManager::class.java)
         ProfileStore.init(this)
         NetworkMemory.init(this)
@@ -214,6 +215,79 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val screenFilter = android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, screenFilter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(screenReceiver, screenFilter)
+        DiagnosticLog.event("APP", "service created")
+        try {
+            connectivity.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                diagCallback,
+            )
+        } catch (e: Exception) {
+            DiagnosticLog.error("NET", "Could not watch the network for the diagnostic log", e)
+        }
+    }
+
+    // Read-only listener for the diagnostic log. It never changes behaviour: it only writes what Android reports,
+    // and only when something differs from what it wrote last time for that network.
+    private val diagLast = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var diagKey = ""
+
+    private fun diagTransport(caps: NetworkCapabilities) = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+        else -> "other"
+    }
+
+    private fun diagNetworkKey() {
+        try {
+            val key = NetworkKey.current(this)
+            if (key != diagKey) {
+                DiagnosticLog.event("NETKEY", "changed: ${diagKey.ifEmpty { "(none)" }} -> $key")
+                diagKey = key
+            }
+        } catch (e: Exception) {
+            // the label is only informational
+        }
+    }
+
+    private val diagCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            DiagnosticLog.event("NET", "onAvailable net=$network")
+            diagNetworkKey()
+        }
+
+        override fun onLost(network: Network) {
+            diagLast.remove("c$network")
+            diagLast.remove("l$network")
+            DiagnosticLog.event("NET", "onLost net=$network")
+            diagNetworkKey()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val summary = "transport=${diagTransport(caps)} validated=" +
+                "${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} metered=" +
+                "${!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}"
+            if (diagLast.put("c$network", summary) != summary) {
+                DiagnosticLog.event("NET", "onCapabilitiesChanged net=$network $summary")
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            val v4 = lp.linkAddresses.count { it.address is java.net.Inet4Address }
+            val v6 = lp.linkAddresses.count { it.address is java.net.Inet6Address }
+            val default4 = lp.routes.any { it.isDefaultRoute && it.gateway is java.net.Inet4Address }
+            val default6 = lp.routes.any { it.isDefaultRoute && it.gateway is java.net.Inet6Address }
+            val mtu = if (Build.VERSION.SDK_INT >= 29) lp.mtu else 0
+            val summary = "iface=${lp.interfaceName} addresses=v4:$v4/v6:$v6 defaultRoute=v4:$default4/v6:$default6 " +
+                "dns=${lp.dnsServers.size} mtu=$mtu"
+            if (diagLast.put("l$network", summary) != summary) {
+                DiagnosticLog.event("NET", "onLinkPropertiesChanged net=$network $summary")
+            }
+            diagNetworkKey()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -302,7 +376,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     override fun onDestroy() {
+        DiagnosticLog.event("APP", "service destroyed")
         try { unregisterReceiver(screenReceiver) } catch (e: IllegalArgumentException) { /* was not registered */ }
+        try { connectivity.unregisterNetworkCallback(diagCallback) } catch (e: Exception) { /* was not registered */ }
         scope.coroutineContext[Job]?.cancel()
         stopBox()
         releaseKillSwitch()
@@ -315,7 +391,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
     // ------------------------------------------------------- Connect / session
 
     private fun connect(selectedId: String?) {
+        val fresh = !wantConnected
         wantConnected = true
+        val mode = if (selectedId == null) "smart connect" else "fixed server"
+        if (fresh) DiagnosticLog.beginSession("connect requested ($mode)")
+        else DiagnosticLog.event("CONNECT", "connect requested again ($mode), session continues")
         lastSelectedId = selectedId
         ConnectIntent.setProfile(this, selectedId)
         ConnectIntent.setWanted(this, true)
@@ -389,6 +469,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             } catch (e: Throwable) {
                 checkedConfigs[cacheKey] = false
                 VpnStatus.log("Skipped ${profile.name}: ${e.message ?: e.javaClass.simpleName}")
+                DiagnosticLog.error("ERROR", "Config check failed for ${profile.name}", e)
             }
         }
         return result
@@ -680,6 +761,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             throw e
         } catch (e: Exception) {
             VpnStatus.log("Could not start the tunnel: ${e.message ?: e.javaClass.simpleName}")
+            DiagnosticLog.error("ERROR", "Tunnel helper start failed", e)
             stopHelper()
             return SessionEnd.NO_SERVER
         }
@@ -696,6 +778,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             withContext(Dispatchers.IO) { startEngine(list, start, withTun = true) }
         } catch (e: Throwable) {
             VpnStatus.log("Could not start: ${e.message ?: e.javaClass.simpleName}")
+            DiagnosticLog.error("ERROR", "Engine start failed", e)
             return SessionEnd.NO_SERVER
         }
         currentCoroutineContext().ensureActive()
@@ -1402,6 +1485,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 }
             } catch (e: Throwable) {
                 VpnStatus.log("Test failed: ${e.message ?: e.javaClass.simpleName}")
+                DiagnosticLog.error("ERROR", "Ping test failed", e)
             } finally {
                 withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { stopBox() }
                 VpnStatus.setPings(PingResults(VpnStatus.pings.value.ms, testing = false))
@@ -1488,6 +1572,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             service?.close()
         } catch (e: Throwable) {
             VpnStatus.log("Stop error: ${e.message}")
+            DiagnosticLog.error("ERROR", "Engine stop failed", e)
         }
         try {
             pfd?.close()

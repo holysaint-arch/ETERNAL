@@ -1,6 +1,7 @@
 package app.smartvpn.ui
 
 import android.widget.Toast
+import kotlinx.coroutines.launch
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -35,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,20 +62,20 @@ fun ProfileScreen(onBack: () -> Unit) {
     val trimmed = email.trim()
     val validEmail = android.util.Patterns.EMAIL_ADDRESS.matcher(trimmed).matches()
 
+    val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val header = "ETERNAL log - " +
-            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date()) + "\n\n"
-        val text = header + logs.joinToString("\n")
-        val ok = try {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
-            true
-        } catch (e: Exception) {
-            false
+        scope.launch {
+            val ok = try {
+                DiagnosticShare.saveTo(context, uri)
+            } catch (e: Exception) {
+                app.smartvpn.vpn.DiagnosticLog.error("EXPORT", "Saving the diagnostic log failed", e)
+                false
+            }
+            Toast.makeText(context, if (ok) "Log saved" else "Could not save the log", Toast.LENGTH_SHORT).show()
         }
-        Toast.makeText(context, if (ok) "Log saved" else "Could not save the log", Toast.LENGTH_SHORT).show()
     }
 
     Column(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
@@ -142,15 +144,9 @@ fun ProfileScreen(onBack: () -> Unit) {
 
             LinkRow(
                 title = "Export logs",
-                subtitle = if (logs.isEmpty()) "The log is empty" else "${logs.size} lines. Save as a text file to send to support",
+                subtitle = "The full connection history. Save as a text file to send to support",
                 icon = { Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(22.dp)) },
-                onClick = {
-                    if (logs.isEmpty()) {
-                        Toast.makeText(context, "The log is empty", Toast.LENGTH_SHORT).show()
-                    } else {
-                        exportLauncher.launch("smartvpn-log.txt")
-                    }
-                },
+                onClick = { exportLauncher.launch(DiagnosticShare.fileName()) },
             )
             Text(
                 "Logs can contain server names and addresses. Check them before sharing.",

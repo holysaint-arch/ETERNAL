@@ -134,10 +134,12 @@ class OpenVpnEngine(
 
     /** Tells OpenVPN to try the server again right now instead of waiting for its own retry timer. */
     fun reconnectNow() {
+        DiagnosticLog.event("CMD", "management: signal SIGUSR1 (reconnect now)")
         try { write("signal SIGUSR1\n") } catch (e: Exception) { /* the control link is closed */ }
     }
 
     fun start() {
+        DiagnosticLog.event("ENGINE", "OpenVPN start requested")
         val libDir = context.applicationInfo.nativeLibraryDir
         val exe = File(libDir, "libovpnexec.so")
         if (!exe.exists()) {
@@ -178,6 +180,7 @@ class OpenVpnEngine(
             Thread({ readOutput(p) }, "ovpn-output").start()
             Thread({ acceptAndManage() }, "ovpn-manage").start()
         } catch (e: Throwable) {
+            DiagnosticLog.error("ERROR", "OpenVPN start failed", e)
             fail("Could not start OpenVPN: ${e.message ?: e.javaClass.simpleName}")
             cleanup()
         }
@@ -189,6 +192,7 @@ class OpenVpnEngine(
      * (stuck waiting for a DNS answer) keeps the old VPN interface open, and that blocks the next connection.
      */
     fun stop(fast: Boolean = false) {
+        DiagnosticLog.event("ENGINE", "OpenVPN stop requested (fast=$fast)")
         stopping = true
         val p = process
         if (!fast) {
@@ -278,6 +282,7 @@ class OpenVpnEngine(
 
     /** How often OpenVPN reports traffic totals. 0 switches the reports off (screen off: nobody reads them). */
     fun setByteCount(seconds: Int) {
+        DiagnosticLog.event("CMD", "management: bytecount $seconds")
         try { write("bytecount $seconds\n") } catch (e: Exception) { /* the control link is closed, nothing to tell */ }
     }
 
@@ -298,7 +303,10 @@ class OpenVpnEngine(
         val command = parts[0]
         val argument = parts.getOrElse(1) { "" }
         when (command) {
-            "HOLD" -> write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
+            "HOLD" -> {
+                DiagnosticLog.event("CMD", "management: hold release, bytecount, state on")
+                write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
+            }
             "PASSWORD" -> handlePassword(argument)
             "NEED-OK" -> handleNeedOk(argument)
             "BYTECOUNT" -> {

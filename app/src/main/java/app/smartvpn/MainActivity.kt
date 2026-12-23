@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
+        app.smartvpn.vpn.DiagnosticLog.init(this)
         ProfileStore.init(this)
         NetworkMemory.init(this)
         ShareSettings.init(this)

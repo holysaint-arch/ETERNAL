@@ -90,6 +90,7 @@ object VpnStatus {
 
     fun set(newState: VpnState) {
         val wasConnected = _state.value is VpnState.Connected
+        if (newState != _state.value) DiagnosticLog.event("STATE", describe(newState))
         _state.value = newState
         if (newState is VpnState.Connected) {
             if (!wasConnected) _connectedSince.value = System.currentTimeMillis()
@@ -103,6 +104,15 @@ object VpnStatus {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "$time  $message"
         _logs.update { (it + line).takeLast(300) }
+        DiagnosticLog.append(message)
+    }
+
+    fun describe(s: VpnState): String = when (s) {
+        is VpnState.Disconnected -> "Disconnected"
+        is VpnState.Connecting -> "Connecting: ${s.step}"
+        is VpnState.Connected -> "Connected via ${s.profileName} (${s.latencyMs} ms)"
+        is VpnState.Failed -> "Failed: ${s.message}"
+        is VpnState.Paused -> "Paused"
     }
 
     fun clearLogs() {

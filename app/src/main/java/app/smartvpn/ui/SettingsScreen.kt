@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import app.smartvpn.data.AppSettings
 import app.smartvpn.data.ProfileStore
 import app.smartvpn.data.IpMode
@@ -94,17 +96,19 @@ fun SettingsScreen(onBack: () -> Unit, onAddTile: (() -> Unit)?) {
         }
     }
 
+    val scope = rememberCoroutineScope()
+    var preparingLog by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val header = "ETERNAL log - " +
-            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date()) + "\n\n"
-        val ok = try {
-            context.contentResolver.openOutputStream(uri)?.use { it.write((header + logs.joinToString("\n")).toByteArray()) }
-            true
-        } catch (e: Exception) {
-            false
+        scope.launch {
+            val ok = try {
+                DiagnosticShare.saveTo(context, uri)
+            } catch (e: Exception) {
+                app.smartvpn.vpn.DiagnosticLog.error("EXPORT", "Saving the diagnostic log failed", e)
+                false
+            }
+            Toast.makeText(context, if (ok) "Log saved" else "Could not save the log", Toast.LENGTH_SHORT).show()
         }
-        Toast.makeText(context, if (ok) "Log saved" else "Could not save the log", Toast.LENGTH_SHORT).show()
     }
 
     Column(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
@@ -227,15 +231,31 @@ fun SettingsScreen(onBack: () -> Unit, onAddTile: (() -> Unit)?) {
             GroupLabel("SUPPORT")
             MatteCard {
                 SettingRow(
-                    "Export engine logs",
-                    hint = if (logs.isEmpty()) "The log is empty" else "${logs.size} lines, saved as a text file. They can contain server names, so check before sharing.",
+                    "Share diagnostic logs",
+                    hint = if (preparingLog) "Preparing the file" else "The full connection history as a text file. Passwords, keys and tokens are removed, server addresses stay.",
                     onClick = {
-                        if (logs.isEmpty()) {
-                            Toast.makeText(context, "The log is empty", Toast.LENGTH_SHORT).show()
-                        } else {
-                            exportLauncher.launch("eternal-log.txt")
+                        if (!preparingLog) {
+                            preparingLog = true
+                            scope.launch {
+                                try {
+                                    val file = DiagnosticShare.build(context)
+                                    if (file == null) Toast.makeText(context, "There are no logs yet", Toast.LENGTH_SHORT).show()
+                                    else DiagnosticShare.share(context, file)
+                                } catch (e: Exception) {
+                                    app.smartvpn.vpn.DiagnosticLog.error("EXPORT", "Sharing the diagnostic log failed", e)
+                                    Toast.makeText(context, "Could not prepare the log", Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    preparingLog = false
+                                }
+                            }
                         }
                     },
+                ) { LineIcon(LineIcons.ChevronRight, palette.muted, 16.dp) }
+                RowDivider()
+                SettingRow(
+                    "Export diagnostic logs",
+                    hint = "Save the same text file to a place you choose",
+                    onClick = { exportLauncher.launch(DiagnosticShare.fileName()) },
                 ) { LineIcon(LineIcons.ChevronRight, palette.muted, 16.dp) }
             }
 
