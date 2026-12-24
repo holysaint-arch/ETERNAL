@@ -76,6 +76,10 @@ class OpenVpnEngine(
     /** When the last soft restart (SIGUSR1) was requested; 0 once OpenVPN has reacted to it. */
     private var restartRequestedAt = 0L
 
+    /** When OpenVPN last told us anything (a state change or a stop at the hold). Tells "busy" from "stuck". */
+    @Volatile
+    private var lastEventAt = android.os.SystemClock.elapsedRealtime()
+
     private val holdTimer = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
         Thread(r, "ovpn-hold").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
@@ -182,32 +186,107 @@ class OpenVpnEngine(
      * the link is down and reconnects by itself, when it waits at the hold (releasing that is the restart), or when a
      * restart it has not yet answered is under way. So one outage can never produce two signals.
      */
-    fun requestSoftRestart(why: String): Boolean {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val refusal: String? = synchronized(holdLock) {
-            when {
+    fun requestSoftRestart(why: String, stalledForMs: Long = Long.MAX_VALUE, onlyWhileReconnecting: Boolean = false): Boolean {
+        var refusal: String? = null
+        var queued: QueuedCommand? = null
+        synchronized(holdLock) {
+            // Everything the decision depends on is read inside the lock, where the CONNECTED/RECONNECTING handler and the
+            // hold release also change it, so the decision sees one consistent moment.
+            val now = android.os.SystemClock.elapsedRealtime()
+            val quietFor = now - lastEventAt
+            refusal = when {
                 !isAlive() -> "the program is not running"
                 !connected -> "it never connected"
-                reconnecting -> "it already reconnects by itself"
+                onlyWhileReconnecting && !reconnecting -> "it is connected again"
+                // OpenVPN that reconnects by itself is left alone, unless it has said nothing for [stalledForMs]: then it
+                // is stuck inside its own connection wait (for TCP that can last two minutes) and one restart frees it.
+                reconnecting && quietFor < stalledForMs -> "it already reconnects by itself (last news $quietFor ms ago)"
                 holdPending -> "it waits at the hold, releasing the hold restarts it"
                 restartRequestedAt != 0L && now - restartRequestedAt < RESTART_GUARD_MS -> "a restart is already under way"
-                else -> {
-                    restartRequestedAt = now
-                    null
+                else -> null
+            }
+            if (refusal == null) {
+                restartRequestedAt = now
+                queued = enqueueCommand("signal SIGUSR1\n", "signal SIGUSR1 ($why)") {
+                    synchronized(holdLock) { restartRequestedAt = 0L }
+                }
+                if (queued == null) {
+                    restartRequestedAt = 0L
+                    refusal = "the engine is shutting down"
                 }
             }
         }
-        if (refusal != null) {
-            DiagnosticLog.event("CMD", "management: SIGUSR1 not sent ($why): $refusal")
+        val refused = refusal
+        val task = queued
+        if (refused != null || task == null) {
+            DiagnosticLog.event("CMD", "management: SIGUSR1 not sent ($why): ${refused ?: "the engine is shutting down"}")
             return false
         }
-        DiagnosticLog.event("CMD", "management: signal SIGUSR1 ($why)")
+        DiagnosticLog.event("CMD", "management: signal SIGUSR1 ($why), queued")
+        val delivered = awaitDelivery(task)
+        // Abandoned = it never started and never will, so nothing was sent and a new request may follow. A write that failed
+        // reset the guard itself. If the outcome is unknown (it started but did not finish in time) the guard stays set, so no
+        // second signal can follow within 5 s.
+        if (!delivered && task.phase.get() == QueuedCommand.ABANDONED) synchronized(holdLock) { restartRequestedAt = 0L }
+        return delivered
+    }
+
+    /**
+     * Queues one management command on the single command thread. The caller must hold [holdLock] while it decides and queues:
+     * the order on the wire is then exactly the order of the decisions, and the caller never touches the socket, so a network
+     * callback cannot wait for I/O. Returns null when the engine is shutting down. [onFailure] runs on the command thread after
+     * a write that did not succeed.
+     */
+    private fun enqueueCommand(text: String, label: String, onFailure: () -> Unit): QueuedCommand? {
+        val phase = java.util.concurrent.atomic.AtomicInteger(QueuedCommand.PENDING)
+        val task = java.util.concurrent.FutureTask(java.util.concurrent.Callable {
+            // The caller may have given up while this waited in the queue. Whoever wins this switch decides: either the command
+            // is written, or it is dropped here, never both.
+            if (!phase.compareAndSet(QueuedCommand.PENDING, QueuedCommand.STARTED)) return@Callable false
+            val ok = writeChecked(text)
+            DiagnosticLog.event("CMD", if (ok) "management: $label written" else "management: $label NOT delivered (control link closed or engine stopping)")
+            if (!ok) onFailure()
+            ok
+        })
         return try {
-            write("signal SIGUSR1\n")
+            holdTimer.execute(task)
+            QueuedCommand(phase, task)
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            null
+        }
+    }
+
+    /** A queued command: [phase] says whether it is still waiting, has started writing, or was abandoned before it started. */
+    private class QueuedCommand(val phase: java.util.concurrent.atomic.AtomicInteger, val task: java.util.concurrent.FutureTask<Boolean>) {
+        companion object {
+            const val PENDING = 0
+            const val STARTED = 1
+            const val ABANDONED = 2
+        }
+    }
+
+    /** Waits for the command thread's answer: true only when the bytes were really written. Never waits more than 4 s. */
+    private fun awaitDelivery(q: QueuedCommand): Boolean = try {
+        q.task.get(2, TimeUnit.SECONDS)
+    } catch (e: java.util.concurrent.TimeoutException) {
+        // Still waiting in the queue (or the queue was dropped by a shutdown): abandon it, so it can never be written later.
+        // Already writing: give it a moment more, its answer is the truth.
+        if (q.phase.compareAndSet(QueuedCommand.PENDING, QueuedCommand.ABANDONED)) false
+        else try { q.task.get(2, TimeUnit.SECONDS) } catch (e2: Exception) { false }
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Writes a command and says whether it went out. Same monitor as [write], so commands never interleave. */
+    @Synchronized
+    private fun writeChecked(text: String): Boolean {
+        val s = socket ?: return false
+        return try {
+            s.outputStream.write(text.toByteArray(Charsets.UTF_8))
+            s.outputStream.flush()
             true
         } catch (e: Exception) {
-            synchronized(holdLock) { restartRequestedAt = 0L }
-            false /* the control link is closed */
+            false
         }
     }
 
@@ -216,6 +295,21 @@ class OpenVpnEngine(
 
     /** True while OpenVPN is stopped at the hold. */
     val holdWaiting: Boolean get() = synchronized(holdLock) { holdPending }
+
+    /** Milliseconds since OpenVPN last said anything or was last released from the hold. */
+    fun silentForMs(): Long = android.os.SystemClock.elapsedRealtime() - lastEventAt
+
+    /** How long OpenVPN has been stopped at the hold, 0 when it is not. */
+    val holdWaitingMs: Long
+        get() = synchronized(holdLock) { if (holdPending) android.os.SystemClock.elapsedRealtime() - holdSince else 0L }
+
+    /** One line with everything that decides what recovery may do, for the log. */
+    fun describeState(): String = synchronized(holdLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        "alive=${isAlive()} connected=$connected reconnecting=$reconnecting holdPending=$holdPending " +
+            "holdWaitsForNetwork=$holdWaitsForNetwork failedTries=$failedTries connects=$connectCount " +
+            "lastNews=${now - lastEventAt} ms ago restartUnderWay=${restartRequestedAt != 0L && now - restartRequestedAt < RESTART_GUARD_MS}"
+    }
 
     /**
      * A network just became available: OpenVPN may go on at once, whatever the reason it waits (no network, or a pause
@@ -240,26 +334,42 @@ class OpenVpnEngine(
         if (release) releaseHold("network is ready")
     }
 
-    /** Releases the hold exactly once, whoever asks first. Returns false when there was nothing to release. */
+    /**
+     * Releases the hold exactly once, whoever asks first. Returns false when there was nothing to release. The command is only
+     * queued here (callers include network callbacks); the command thread writes it and logs "written" or "NOT delivered".
+     */
     private fun releaseHold(why: String): Boolean {
-        val waited: Long
+        val bytecount = if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0
         synchronized(holdLock) {
             if (!holdPending) return false
             holdPending = false
             holdWaitsForNetwork = false
-            holdGeneration++
+            val generation = ++holdGeneration
             val now = android.os.SystemClock.elapsedRealtime()
-            waited = now - holdSince
+            val waited = now - holdSince
+            // The release starts a new attempt, so "OpenVPN has been silent" must count from here, not from the old HOLD line.
+            lastEventAt = now
             lastHoldReleaseAt = now
             connectCountAtRelease = connectCount
-        }
-        DiagnosticLog.event("CMD", "management: hold release ($why), held $waited ms, bytecount, state on")
-        try {
-            write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
-        } catch (e: Exception) {
-            // the control link is closed
+            val queued = enqueueCommand(
+                "hold release\nbytecount $bytecount\nstate on\n",
+                "hold release ($why), held $waited ms, bytecount, state on",
+            ) { holdReleaseFailed(generation) }
+            if (queued == null) DiagnosticLog.event("CMD", "management: hold release ($why) NOT delivered, the engine is shutting down")
         }
         return true
+    }
+
+    /** A hold release did not arrive. The command thread has logged it; here the hold is put back so the state tells the truth. */
+    private fun holdReleaseFailed(generation: Int) {
+        synchronized(holdLock) {
+            // Not when the engine is ending, and not when a newer HOLD or release has taken over since.
+            if (stopping || ended || holdPending || holdGeneration != generation) return
+            holdPending = true
+            holdWaitsForNetwork = true
+            holdSince = android.os.SystemClock.elapsedRealtime()
+        }
+        DiagnosticLog.event("CMD", "management: OpenVPN is still held, the release did not arrive (the next network event or the recovery deadline decides)")
     }
 
     private var holdSince = 0L
@@ -481,6 +591,7 @@ class OpenVpnEngine(
         val parts = line.substring(1).split(":", limit = 2)
         val command = parts[0]
         val argument = parts.getOrElse(1) { "" }
+        if (command == "HOLD" || command == "STATE") lastEventAt = android.os.SystemClock.elapsedRealtime()
         when (command) {
             "HOLD" -> onHold()
             "PASSWORD" -> handlePassword(argument)
@@ -501,14 +612,23 @@ class OpenVpnEngine(
                     remoteSocketIp = f.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
                     localSocketIp = f.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() }
                     DiagnosticLog.event("ENGINE", "OpenVPN socket: local ${localSocketIp ?: "?"} to server ${remoteSocketIp ?: "?"}:${f.getOrNull(3)?.trim() ?: "?"}")
-                    val wasDown = reconnecting
-                    synchronized(holdLock) { restartRequestedAt = 0L }
-                    connected = true; connectCount++; reconnecting = false
+                    // One step under the lock: a restart decision sees either "reconnecting, old count" or "connected, new count".
+                    var wasDown = false
+                    synchronized(holdLock) {
+                        wasDown = reconnecting
+                        restartRequestedAt = 0L
+                        lastEventAt = android.os.SystemClock.elapsedRealtime()
+                        connected = true; connectCount++; reconnecting = false
+                    }
                     if (wasDown) onReconnecting()
                 }
                 if (state == "RECONNECTING") {
-                    synchronized(holdLock) { restartRequestedAt = 0L }
-                    if (connected) { reconnecting = true; onReconnecting() }
+                    var nowDown = false
+                    synchronized(holdLock) {
+                        restartRequestedAt = 0L
+                        if (connected) { reconnecting = true; nowDown = true }
+                    }
+                    if (nowDown) onReconnecting()
                 }
                 if (state == "EXITING") ended = true
                 if (state == "AUTH_FAILED" && failure == null) failure = "Wrong username or password"

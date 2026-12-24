@@ -1104,6 +1104,16 @@ class SmartVpnService : VpnService(), PlatformInterface {
             var internetBackAt = 0L
             var nudged = false
             var liveKey = networkKey
+            // Called by selfRecovered() on every wake-up while OpenVPN is reconnecting by itself. Sends the one soft restart of
+            // this outage once OpenVPN has been silent for 5 s (the immediate call after the network returned may have been
+            // too early for that). Never sends a second one: [nudged] is shared with the immediate calls.
+            val stallRescue: () -> Boolean = rescue@{
+                if (nudged || engine.silentForMs() < 5_000L) return@rescue false
+                if (!engine.requestSoftRestart("the internet works but OpenVPN reported nothing for 5 s", 5_000L, true)) return@rescue false
+                nudged = true
+                stage("OpenVPN was stuck while reconnecting, soft restart (SIGUSR1) sent (${engine.describeState()})")
+                true
+            }
             try {
                 while (currentCoroutineContext().isActive) {
                     if (!pendingEvent) {
@@ -1123,7 +1133,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         withTimeoutOrNull(wait) { ovpnEvents.receive() }
                     }
                     pendingEvent = false
-                    if (engine.holdWaiting && pathReady()) engine.releasePendingHold()
+                    if (engine.holdWaiting) {
+                        if (pathReady()) engine.releasePendingHold()
+                        // A network exists but never got an address or route: go on anyway after 5 s.
+                        else if (!noNetwork() && engine.holdWaitingMs > 5_000L) engine.onNetworkAvailable()
+                    }
                     if (noNetwork()) {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
@@ -1131,13 +1145,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         awaitPathReady()
                         engine.onNetworkAvailable()
                         stage("a network is back, OpenVPN link is ${if (engine.reconnecting) "known to be down, it reconnects by itself" else "not reported down"}")
+                        stage("OpenVPN state: ${engine.describeState()}")
                         val connectsBefore = engine.connectCount
                         var nudgeSent = false
                         // OpenVPN that already knows its link is down retries by itself the moment the hold is
                         // released; another signal would throw away a connection that is being made. Only a link
                         // OpenVPN still believes is up (a dead TCP socket after a network switch) needs one nudge.
                         if (!nudged) {
-                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned")
+                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned", 5_000L)
                             if (nudgeSent) {
                                 nudged = true
                                 stage("OpenVPN still believes the old link is up, soft restart (SIGUSR1) sent")
@@ -1145,7 +1160,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         }
                         // The same OpenVPN program is still alive and retrying, with its tunnel open. Let it finish
                         // the job: a fresh program has to start, resolve and log in again, which is much slower.
-                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1)) {
+                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1, stallRescue)) {
                             stage("OpenVPN reports connected, checking that traffic flows")
                             if (tunnelCarriesTraffic(engine)) {
                                 stage("traffic through the tunnel confirmed, same OpenVPN program")
@@ -1162,33 +1177,36 @@ class SmartVpnService : VpnService(), PlatformInterface {
                             networkProblem = true
                             break
                         }
-                        stage("OpenVPN did not recover in time, starting a new OpenVPN program")
+                        stage("OpenVPN did not recover in time (${engine.describeState()}), starting a new OpenVPN program")
                         VpnStatus.log("Network is back, restarting OpenVPN on it")
                         networkProblem = true
                         break
                     }
                     val now = NetworkKey.current(this)
-                    val socketNetworkLost = linkLost
+                    // onLost can be missed or arrive after the loop looked: a network object Android no longer knows is lost too.
+                    val socketNetworkLost = linkLost || connectedNetwork?.let { connectivity.getNetworkCapabilities(it) == null } == true
                     if (socketNetworkLost ||
                         (now != liveKey && now != "offline" && !now.endsWith("unknown") && !liveKey.endsWith("unknown"))
                     ) {
                         linkLost = false
+                        connectedNetwork = null
                         stage(if (socketNetworkLost) "the network OpenVPN's socket was on went away and came back" else "the network changed (${liveKey.substringBefore(':')} to ${now.substringBefore(':')})")
                         awaitPathReady()
                         engine.onNetworkAvailable()
+                        stage("OpenVPN state: ${engine.describeState()}")
                         val connectsBefore = engine.connectCount
                         var nudgeSent = false
                         // OpenVPN that already knows its link is down retries by itself the moment the hold is
                         // released; another signal would throw away a connection that is being made. Only a link
                         // OpenVPN still believes is up (a dead TCP socket after a network switch) needs one nudge.
                         if (!nudged) {
-                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned")
+                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned", 5_000L)
                             if (nudgeSent) {
                                 nudged = true
                                 stage("OpenVPN still believes the old link is up, soft restart (SIGUSR1) sent")
                             }
                         }
-                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1)) {
+                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1, stallRescue)) {
                             stage("OpenVPN reports connected, checking that traffic flows")
                             if (tunnelCarriesTraffic(engine)) {
                                 stage("traffic through the tunnel confirmed, same OpenVPN program")
@@ -1205,7 +1223,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                             networkProblem = true
                             break
                         }
-                        stage("OpenVPN did not recover in time, starting a new OpenVPN program")
+                        stage("OpenVPN did not recover in time (${engine.describeState()}), starting a new OpenVPN program")
                         VpnStatus.log("The network changed, restarting OpenVPN on it")
                         networkProblem = true
                         break
@@ -1233,9 +1251,17 @@ class SmartVpnService : VpnService(), PlatformInterface {
                             val at = SystemClock.elapsedRealtime()
                             if (internetBackAt == 0L) internetBackAt = at
                             engine.releasePendingHold()
-                            // OpenVPN is already reconnecting by itself. A signal now would only throw away the handshake it
-                            // is in the middle of, so it gets until the 10 s limit below and is then started again.
-                            if (at - internetBackAt >= 10_000L) {
+                            // OpenVPN is reconnecting by itself and is left alone while it reports progress. If it has said
+                            // nothing for 5 s although the internet works, it is stuck inside its own connection wait: ONE soft
+                            // restart per outage frees it. Only if that does not help either is a new program started.
+                            if (!nudged && at - internetBackAt >= 3_000L &&
+                                engine.requestSoftRestart("the internet works but OpenVPN reported nothing for 5 s", 5_000L, true)
+                            ) {
+                                nudged = true
+                                stage("OpenVPN was stuck while reconnecting, soft restart (SIGUSR1) sent (${engine.describeState()})")
+                            }
+                            if (at - internetBackAt >= (if (nudged) 16_000L else 10_000L)) {
+                                stage("OpenVPN still not connected (${engine.describeState()})")
                                 VpnStatus.log("The internet is back but OpenVPN did not reconnect, restarting it")
                                 networkProblem = true
                                 break
@@ -1291,17 +1317,34 @@ class SmartVpnService : VpnService(), PlatformInterface {
      * True when OpenVPN, which already knows its link to the server is down, brings it back by itself within [ms].
      * When it does not know (nothing was reported), this is false and the caller restarts it as before.
      */
-    private suspend fun selfRecovered(engine: OpenVpnEngine, ms: Long, connectsBefore: Int = -1): Boolean {
+    private suspend fun selfRecovered(
+        engine: OpenVpnEngine,
+        ms: Long,
+        connectsBefore: Int = -1,
+        stallNudge: (() -> Boolean)? = null,
+    ): Boolean {
         // [connectsBefore] >= 0: we just told a link that still looked up to reconnect, so wait for a NEW connection.
-        if (connectsBefore < 0 && !engine.reconnecting) return false
-        val deadline = SystemClock.elapsedRealtime() + ms
+        var newConnectionAfter = connectsBefore
+        if (newConnectionAfter < 0 && !engine.reconnecting) return false
+        var deadline = SystemClock.elapsedRealtime() + ms
         while (currentCoroutineContext().isActive) {
             val left = deadline - SystemClock.elapsedRealtime()
             if (left <= 0L) return false
             withTimeoutOrNull(minOf(left, 1_000L)) { ovpnEvents.receive() }
             if (engine.ended || engine.failure != null) return false
-            if (connectsBefore >= 0) {
-                if (engine.connectCount > connectsBefore && !engine.reconnecting) return true
+            // OpenVPN reconnects by itself and no restart was sent yet: if it goes quiet for 5 s, [stallNudge] sends the one
+            // soft restart. This runs on every wake-up (an event, or at the latest after 1 s), so a restart that was too early
+            // at the moment the network returned is simply tried again once the 5 s are over.
+            if (stallNudge != null && newConnectionAfter < 0 && engine.reconnecting) {
+                val before = engine.connectCount
+                if (stallNudge()) {
+                    newConnectionAfter = before
+                    // The new handshake needs about 4 s; the full restart must not cut it off.
+                    deadline = maxOf(deadline, SystemClock.elapsedRealtime() + 8_000L)
+                }
+            }
+            if (newConnectionAfter >= 0) {
+                if (engine.connectCount > newConnectionAfter && !engine.reconnecting) return true
             } else if (!engine.reconnecting && engine.connected) return true
         }
         return false
