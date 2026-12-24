@@ -70,8 +70,79 @@ object DiagnosticLog {
         append("[$tag] $message: ${throwable.javaClass.name}: ${throwable.message}\n${throwable.stackTraceToString()}")
     }
 
+    // Retry noise: when OpenVPN fails again and again (no network, server down) the same few lines repeat hundreds of
+    // times a second and would push the real timeline out of the size limit. The first few of a burst are kept, the
+    // rest are counted, and the summary line names the first and the last left-out line with both clocks.
+    // Never summarized, whatever the rate: hold / release / kept lines, network changes, CONNECTED, TLS, PROOF.
+    private val noise = Regex(
+        "Attempting to establish TCP connection|failed: Network is unreachable|RECONNECTING connection-failed|" +
+            "SIGUSR1\\[connection failed|OpenVPN state RECONNECTING|TCP connection attempt #|OpenVPN: TCP_CONNECT|" +
+            "Preserving recently used remote|Socket Buffers",
+    )
+    private val neverHidden = Regex("management: hold|\\[PROOF\\]|CONNECTED|network available|network lost|LinkProperties")
+    private const val NOISE_KEEP = 14
+    private const val NOISE_GAP_MS = 3_000L
+    private const val NOISE_SUMMARY_MS = 5_000L
+    private val noiseLock = Any()
+    private var noiseKept = 0
+    private var noiseHidden = 0
+    private var noiseLastAt = 0L
+    private var noiseSummaryAt = 0L
+    private var hiddenFirstWall = 0L
+    private var hiddenFirstMono = 0L
+    private var hiddenLastWall = 0L
+    private var hiddenLastMono = 0L
+    private val clock = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /** Text for a burst summary; call only while holding [noiseLock]. */
+    private fun burstSummary(prefix: String): String =
+        "[LOG] $noiseHidden $prefix, first ${clock.format(Date(hiddenFirstWall))} (mono=$hiddenFirstMono ms), " +
+            "last ${clock.format(Date(hiddenLastWall))} (mono=$hiddenLastMono ms)"
+
     fun append(message: String) {
         val mono = SystemClock.elapsedRealtime()
+        val wall = System.currentTimeMillis()
+        var summary: String? = null
+        var hide = false
+        if (noise.containsMatchIn(message) && !neverHidden.containsMatchIn(message)) {
+            synchronized(noiseLock) {
+                if (noiseLastAt != 0L && mono - noiseLastAt > NOISE_GAP_MS) {
+                    if (noiseHidden > 0) summary = burstSummary("repeated retry lines left out (end of burst)")
+                    noiseKept = 0
+                    noiseHidden = 0
+                    noiseSummaryAt = mono
+                }
+                noiseLastAt = mono
+                if (noiseKept < NOISE_KEEP) {
+                    noiseKept++
+                } else {
+                    if (noiseHidden == 0) { hiddenFirstWall = wall; hiddenFirstMono = mono }
+                    hiddenLastWall = wall
+                    hiddenLastMono = mono
+                    noiseHidden++
+                    hide = true
+                    if (mono - noiseSummaryAt >= NOISE_SUMMARY_MS) {
+                        noiseSummaryAt = mono
+                        summary = burstSummary("repeated retry lines left out so far in this burst")
+                    }
+                }
+            }
+        } else {
+            // Any other line ends a burst: say how much was left out before it, so the order of events stays readable.
+            synchronized(noiseLock) {
+                if (noiseHidden > 0) {
+                    summary = burstSummary("repeated retry lines left out")
+                    noiseKept = 0
+                    noiseHidden = 0
+                    noiseLastAt = 0L
+                }
+            }
+        }
+        summary?.let { enqueue(mono, it) }
+        if (!hide) enqueue(mono, message)
+    }
+
+    private fun enqueue(mono: Long, message: String) {
         val start = sessionStartMono
         val session = if (start == 0L) -1L else mono - start
         channel.trySend(Line(System.currentTimeMillis(), mono, session, DiagnosticRedactor.redact(message)))

@@ -50,6 +50,46 @@ class OpenVpnEngine(
     @Volatile
     private var stopping = false
 
+    /** How many times OpenVPN has reported CONNECTED. Lets the caller wait for a NEW connection, not the old one. */
+    @Volatile
+    var connectCount = 0
+        private set
+
+    /**
+     * Asked every time OpenVPN stops at its management hold (start and after each restart). While it says false there
+     * is no usable network, so the hold is kept: releasing it would only make OpenVPN fail again at once, hundreds
+     * of times a second. Set by the service; the default never waits.
+     */
+    @Volatile
+    var networkReady: () -> Boolean = { true }
+
+    // Everything about the management hold is changed only while holding [holdLock], so a network callback, the retry
+    // timer and the management thread can never release the same hold twice or miss one.
+    private val holdLock = Any()
+    private var holdPending = false
+    private var holdWaitsForNetwork = false
+    private var holdGeneration = 0
+    private var lastHoldReleaseAt = 0L
+    private var connectCountAtRelease = 0
+    private var failedTries = 0
+
+    /** When the last soft restart (SIGUSR1) was requested; 0 once OpenVPN has reacted to it. */
+    private var restartRequestedAt = 0L
+
+    private val holdTimer = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "ovpn-hold").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+
+    /** The IP address OpenVPN's own socket uses on the phone, from its CONNECTED report. Null until connected. */
+    @Volatile
+    var localSocketIp: String? = null
+        private set
+
+    /** The server address OpenVPN is really connected to, from its CONNECTED report. */
+    @Volatile
+    var remoteSocketIp: String? = null
+        private set
+
     private var process: Process? = null
     private var server: LocalServerSocket? = null
     private var serverSocket: LocalSocket? = null
@@ -74,6 +114,9 @@ class OpenVpnEngine(
         private val resolved = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
         private val remoteLine = Regex("""^\s*remote\s+(\S+)\s+(\d+)(\s+\S+)?\s*$""")
         private val ipLiteral = Regex("""^[0-9.]+$|^[0-9a-fA-F:]+$""")
+
+        /** After this long a soft restart that OpenVPN never answered no longer blocks a new one. */
+        private const val RESTART_GUARD_MS = 5_000L
 
         fun isAvailable(context: Context): Boolean =
             File(context.applicationInfo.nativeLibraryDir, "libovpnexec.so").exists()
@@ -132,10 +175,145 @@ class OpenVpnEngine(
         return out.toString()
     }
 
-    /** Tells OpenVPN to try the server again right now instead of waiting for its own retry timer. */
-    fun reconnectNow() {
-        DiagnosticLog.event("CMD", "management: signal SIGUSR1 (reconnect now)")
-        try { write("signal SIGUSR1\n") } catch (e: Exception) { /* the control link is closed */ }
+    /**
+     * Soft restart: tells the running OpenVPN program to drop its (possibly dead) connection and connect again, which
+     * keeps the process and is much faster than starting a new one. Returns true only when the signal was really sent.
+     * It is refused (and says why in the log) when the program is not alive or never connected, when it already knows
+     * the link is down and reconnects by itself, when it waits at the hold (releasing that is the restart), or when a
+     * restart it has not yet answered is under way. So one outage can never produce two signals.
+     */
+    fun requestSoftRestart(why: String): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val refusal: String? = synchronized(holdLock) {
+            when {
+                !isAlive() -> "the program is not running"
+                !connected -> "it never connected"
+                reconnecting -> "it already reconnects by itself"
+                holdPending -> "it waits at the hold, releasing the hold restarts it"
+                restartRequestedAt != 0L && now - restartRequestedAt < RESTART_GUARD_MS -> "a restart is already under way"
+                else -> {
+                    restartRequestedAt = now
+                    null
+                }
+            }
+        }
+        if (refusal != null) {
+            DiagnosticLog.event("CMD", "management: SIGUSR1 not sent ($why): $refusal")
+            return false
+        }
+        DiagnosticLog.event("CMD", "management: signal SIGUSR1 ($why)")
+        return try {
+            write("signal SIGUSR1\n")
+            true
+        } catch (e: Exception) {
+            synchronized(holdLock) { restartRequestedAt = 0L }
+            false /* the control link is closed */
+        }
+    }
+
+    /** True while the OpenVPN program is running and has not been told to stop or failed. */
+    fun isAlive(): Boolean = process?.isAlive == true && !ended && failure == null && !stopping
+
+    /** True while OpenVPN is stopped at the hold. */
+    val holdWaiting: Boolean get() = synchronized(holdLock) { holdPending }
+
+    /**
+     * A network just became available: OpenVPN may go on at once, whatever the reason it waits (no network, or a pause
+     * after failed tries), and the pause schedule starts again from zero. Safe to call at any time, from any thread.
+     */
+    fun onNetworkAvailable() {
+        val waiting = synchronized(holdLock) {
+            failedTries = 0
+            holdPending
+        }
+        if (waiting) releaseHold("a network is available")
+    }
+
+    /** Lets OpenVPN go on if it waits at the hold only because there was no network. Never cuts a retry pause short. */
+    fun releasePendingHold() {
+        val release = synchronized(holdLock) {
+            if (holdPending && holdWaitsForNetwork) {
+                failedTries = 0
+                true
+            } else false
+        }
+        if (release) releaseHold("network is ready")
+    }
+
+    /** Releases the hold exactly once, whoever asks first. Returns false when there was nothing to release. */
+    private fun releaseHold(why: String): Boolean {
+        val waited: Long
+        synchronized(holdLock) {
+            if (!holdPending) return false
+            holdPending = false
+            holdWaitsForNetwork = false
+            holdGeneration++
+            val now = android.os.SystemClock.elapsedRealtime()
+            waited = now - holdSince
+            lastHoldReleaseAt = now
+            connectCountAtRelease = connectCount
+        }
+        DiagnosticLog.event("CMD", "management: hold release ($why), held $waited ms, bytecount, state on")
+        try {
+            write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
+        } catch (e: Exception) {
+            // the control link is closed
+        }
+        return true
+    }
+
+    private var holdSince = 0L
+
+    /**
+     * OpenVPN stops here at the start and after every internal restart. The pending flag is set BEFORE the network is
+     * looked at, and the network is looked at again after the flag is visible to the callbacks: whichever happens
+     * last (the network arriving or the hold starting) sees the other and releases. A release cannot be missed.
+     */
+    private fun onHold() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val generation: Int
+        val pause: Long
+        synchronized(holdLock) {
+            restartRequestedAt = 0L
+            if (lastHoldReleaseAt != 0L && connectCount == connectCountAtRelease) failedTries++ else failedTries = 0
+            pause = ReconnectBackoff.delayFor(failedTries)
+            holdPending = true
+            holdWaitsForNetwork = true
+            holdSince = now
+            generation = ++holdGeneration
+        }
+        if (!networkReady()) {
+            DiagnosticLog.event("CMD", "management: hold kept, there is no usable network yet (failed tries in a row: $failedTries)")
+            // A network that arrives now finds holdPending set and releases; one that arrived just before the line
+            // above is caught by this second look.
+            if (networkReady()) releasePendingHold()
+            return
+        }
+        if (pause == 0L) {
+            releaseHold("network is ready, no pause (failed tries in a row: $failedTries)")
+            return
+        }
+        synchronized(holdLock) {
+            if (generation != holdGeneration || !holdPending) return
+            holdWaitsForNetwork = false
+        }
+        DiagnosticLog.event("CMD", "management: hold kept for $pause ms, $failedTries failed tries in a row")
+        try {
+            holdTimer.schedule(Runnable {
+                if (stopping || ended) return@Runnable
+                val stillMine = synchronized(holdLock) { holdPending && generation == holdGeneration }
+                if (!stillMine) return@Runnable
+                if (networkReady()) {
+                    releaseHold("pause of $pause ms is over")
+                } else {
+                    synchronized(holdLock) { if (generation == holdGeneration) holdWaitsForNetwork = true }
+                    DiagnosticLog.event("CMD", "management: pause over but there is no usable network, waiting for it")
+                    if (networkReady()) releasePendingHold()
+                }
+            }, pause, TimeUnit.MILLISECONDS)
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            // the engine is being stopped
+        }
     }
 
     fun start() {
@@ -194,6 +372,7 @@ class OpenVpnEngine(
     fun stop(fast: Boolean = false) {
         DiagnosticLog.event("ENGINE", "OpenVPN stop requested (fast=$fast)")
         stopping = true
+        holdTimer.shutdownNow()
         val p = process
         if (!fast) {
             try {
@@ -303,10 +482,7 @@ class OpenVpnEngine(
         val command = parts[0]
         val argument = parts.getOrElse(1) { "" }
         when (command) {
-            "HOLD" -> {
-                DiagnosticLog.event("CMD", "management: hold release, bytecount, state on")
-                write("hold release\nbytecount ${if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) 2 else 0}\nstate on\n")
-            }
+            "HOLD" -> onHold()
             "PASSWORD" -> handlePassword(argument)
             "NEED-OK" -> handleNeedOk(argument)
             "BYTECOUNT" -> {
@@ -319,11 +495,25 @@ class OpenVpnEngine(
                 val v = argument.split(",", limit = 3)
                 val state = v.getOrNull(1) ?: return
                 VpnStatus.log("OpenVPN: $state ${v.getOrNull(2).orEmpty()}".trim())
-                onState(state)
-                if (state == "CONNECTED") { val wasDown = reconnecting; connected = true; reconnecting = false; if (wasDown) onReconnecting() }
-                if (state == "RECONNECTING" && connected) { reconnecting = true; onReconnecting() }
+                if (state == "CONNECTED") {
+                    // v[2] = "SUCCESS,<tunnel ip>,<server ip>,<server port>,<local ip>,<local port>"
+                    val f = v.getOrNull(2).orEmpty().split(",")
+                    remoteSocketIp = f.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
+                    localSocketIp = f.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() }
+                    DiagnosticLog.event("ENGINE", "OpenVPN socket: local ${localSocketIp ?: "?"} to server ${remoteSocketIp ?: "?"}:${f.getOrNull(3)?.trim() ?: "?"}")
+                    val wasDown = reconnecting
+                    synchronized(holdLock) { restartRequestedAt = 0L }
+                    connected = true; connectCount++; reconnecting = false
+                    if (wasDown) onReconnecting()
+                }
+                if (state == "RECONNECTING") {
+                    synchronized(holdLock) { restartRequestedAt = 0L }
+                    if (connected) { reconnecting = true; onReconnecting() }
+                }
                 if (state == "EXITING") ended = true
                 if (state == "AUTH_FAILED" && failure == null) failure = "Wrong username or password"
+                // Told last: every flag above is already final, so whoever wakes up on this sees the new state.
+                onState(state)
             }
             "FATAL" -> fail("OpenVPN: $argument")
         }

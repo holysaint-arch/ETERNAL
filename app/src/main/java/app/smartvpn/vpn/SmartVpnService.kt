@@ -557,7 +557,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             if (pathReady() || withTimeoutOrNull(readyWaitMs) { gate.await() } != null) {
                 val best = pickBestNetwork()
                 val name = best?.let { connectivity.getLinkProperties(it)?.interfaceName }
-                stage("LinkProperties ready on ${name ?: "?"}: IP address and default route present")
+                stage("LinkProperties ready on ${name ?: "?"}: IP address and default route present (${best?.let { describeNetwork(it) } ?: "?"})")
                 return true
             }
             stage("LinkProperties not ready after $readyWaitMs ms (no IP address or default route), trying anyway")
@@ -974,18 +974,49 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         "CONNECTED" -> stage("OpenVPN CONNECTED")
                         else -> stage("OpenVPN state $state")
                     }
+                    // Whoever waits for OpenVPN (start wait, recovery wait) wakes up on the event itself.
+                    if (state == "CONNECTED" || state == "RECONNECTING" || state == "EXITING" || state == "AUTH_FAILED") ovpnEvents.trySend(Unit)
                 },
             )
             ovpn = engine
+            engine.networkReady = { pathReady() }
             lastOvpnBytes = null
+            connectedNetwork = null
+            linkLost = false
             stage("starting OpenVPN program for ${profile.name}")
-            withContext(Dispatchers.IO) { engine.start() }
-
-            val until = SystemClock.elapsedRealtime() + perServerMs
-            while (currentCoroutineContext().isActive && !engine.connected && engine.failure == null &&
-                !engine.ended && SystemClock.elapsedRealtime() < until
-            ) {
-                delay(250)
+            // The hold is released by the network callbacks the moment a network is ready; this loop only sleeps until
+            // OpenVPN reports a state (or one second passes as a safety net), it does not poll.
+            val startCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (pathReady()) engine.onNetworkAvailable()
+                    ovpnEvents.trySend(Unit)
+                }
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (pathReady()) engine.releasePendingHold()
+                }
+            }
+            val startRequest = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            ovpnEvents.tryReceive() // forget old signals
+            connectivity.registerNetworkCallback(startRequest, startCallback)
+            try {
+                withContext(Dispatchers.IO) { engine.start() }
+                val startedAt = SystemClock.elapsedRealtime()
+                val until = startedAt + perServerMs
+                while (currentCoroutineContext().isActive && !engine.connected && engine.failure == null &&
+                    !engine.ended && SystemClock.elapsedRealtime() < until
+                ) {
+                    if (engine.holdWaiting) {
+                        if (pathReady()) engine.releasePendingHold()
+                        // A network exists but never got an address or route: try anyway after 5 s, as before.
+                        else if (!noNetwork() && SystemClock.elapsedRealtime() - startedAt > 5_000L) engine.onNetworkAvailable()
+                    }
+                    withTimeoutOrNull(1_000L) { ovpnEvents.receive() }
+                }
+            } finally {
+                try { connectivity.unregisterNetworkCallback(startCallback) } catch (e: IllegalArgumentException) { /* already gone */ }
             }
             if (!currentCoroutineContext().isActive) return SessionEnd.CANCELLED
 
@@ -997,15 +1028,19 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 continue
             }
 
-            // Connected: check that traffic really flows.
-            val latency = withContext(Dispatchers.IO) { Prober.probe(null, PROBE_TIMEOUT_MS) }
+            // OpenVPN says CONNECTED. That alone proves nothing, so "Connected" is shown only after a connection bound to
+            // the VPN network has been answered. There is no unbound fallback: a test that could leave around the
+            // tunnel would turn a broken tunnel into a false "Connected".
+            val proof = withContext(Dispatchers.IO) { confirmTunnelTraffic() }
+            val latency = (proof as? Proof.Ok)?.ms
             if (latency == null) {
-                VpnStatus.log("OpenVPN ${profile.name}: connected but no traffic")
-                NetworkMemory.record(networkKey, profile.id, false)
+                VpnStatus.log("OpenVPN ${profile.name}: connected but traffic could not be confirmed (${describeProof(proof)}), not shown as Connected")
+                if (proof is Proof.NoTraffic) NetworkMemory.record(networkKey, profile.id, false)
                 withContext(Dispatchers.IO) { engine.stop() }
                 ovpn = null
                 continue
             }
+            recordConnectedNetwork(engine)
             NetworkMemory.record(networkKey, profile.id, true)
             currentName = profile.name
             VpnStatus.set(VpnState.Connected(profile.id, profile.name, latency))
@@ -1022,21 +1057,33 @@ class SmartVpnService : VpnService(), PlatformInterface {
             // changes, the quickest reliable recovery is to start it again, not to wait for it to notice.
             var failures = 0
             var networkProblem = false
+            val watchStartedAt = SystemClock.elapsedRealtime()
             val netCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (netBackAt == 0L) {
+                    // Registering a callback reports the networks that already exist at once; that is not a return.
+                    if (netBackAt == 0L && SystemClock.elapsedRealtime() - watchStartedAt > 1_500L) {
                         val now = SystemClock.elapsedRealtime()
                         if (netLostAt == 0L) netLostAt = now
                         netBackAt = now
                         tcpAttempts = 0
-                        stage("network available")
+                        stage("network available: ${describeNetwork(network)}")
                     }
+                    if (pathReady()) engine.onNetworkAvailable()
                     ovpnEvents.trySend(Unit)
                 }
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (pathReady()) engine.releasePendingHold()
+                }
                 override fun onLost(network: Network) {
+                    if (network == connectedNetwork) {
+                        // The network OpenVPN's socket lives on is gone, even if another one is up already or this one
+                        // is back before the loop looks: that socket is dead and needs a restart.
+                        linkLost = true
+                        stage("the network OpenVPN uses was lost (net ${network.networkHandle})")
+                    }
                     if (netLostAt == 0L && netBackAt == 0L) {
                         netLostAt = SystemClock.elapsedRealtime()
-                        stage("network lost")
+                        stage("network lost (net ${network.networkHandle})")
                     }
                     ovpnEvents.trySend(Unit)
                 }
@@ -1076,25 +1123,35 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         withTimeoutOrNull(wait) { ovpnEvents.receive() }
                     }
                     pendingEvent = false
+                    if (engine.holdWaiting && pathReady()) engine.releasePendingHold()
                     if (noNetwork()) {
                         // No internet: wait quietly (no probes), then start OpenVPN again on the network that comes back.
                         VpnStatus.set(VpnState.Connecting(STEP_WAITING_FOR_INTERNET))
                         updateNotification("Waiting for the internet...")
                         awaitPathReady()
-                        stage("a network is back, OpenVPN link is ${if (engine.reconnecting) "known to be down" else "not reported down"}")
-                        if (engine.reconnecting && !nudged) {
-                            nudged = true
-                            stage("reconnectNow requested")
-                            engine.reconnectNow()
+                        engine.onNetworkAvailable()
+                        stage("a network is back, OpenVPN link is ${if (engine.reconnecting) "known to be down, it reconnects by itself" else "not reported down"}")
+                        val connectsBefore = engine.connectCount
+                        var nudgeSent = false
+                        // OpenVPN that already knows its link is down retries by itself the moment the hold is
+                        // released; another signal would throw away a connection that is being made. Only a link
+                        // OpenVPN still believes is up (a dead TCP socket after a network switch) needs one nudge.
+                        if (!nudged) {
+                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned")
+                            if (nudgeSent) {
+                                nudged = true
+                                stage("OpenVPN still believes the old link is up, soft restart (SIGUSR1) sent")
+                            }
                         }
                         // The same OpenVPN program is still alive and retrying, with its tunnel open. Let it finish
                         // the job: a fresh program has to start, resolve and log in again, which is much slower.
-                        if (selfRecovered(engine, 10_000L)) {
+                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1)) {
                             stage("OpenVPN reports connected, checking that traffic flows")
                             if (tunnelCarriesTraffic(engine)) {
                                 stage("traffic through the tunnel confirmed, same OpenVPN program")
                                 outageOver()
                                 VpnStatus.log("OpenVPN reconnected by itself")
+                                VpnStatus.set(VpnState.Connected(profile.id, profile.name, proofMs))
                                 liveKey = NetworkKey.current(this)
                                 reconnectingSince = 0L
                                 internetBackAt = 0L
@@ -1111,20 +1168,33 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         break
                     }
                     val now = NetworkKey.current(this)
-                    if (now != liveKey && now != "offline" && !now.endsWith("unknown") && !liveKey.endsWith("unknown")) {
-                        stage("the network changed (${liveKey.substringBefore(':')} to ${now.substringBefore(':')})")
+                    val socketNetworkLost = linkLost
+                    if (socketNetworkLost ||
+                        (now != liveKey && now != "offline" && !now.endsWith("unknown") && !liveKey.endsWith("unknown"))
+                    ) {
+                        linkLost = false
+                        stage(if (socketNetworkLost) "the network OpenVPN's socket was on went away and came back" else "the network changed (${liveKey.substringBefore(':')} to ${now.substringBefore(':')})")
                         awaitPathReady()
-                        if (engine.reconnecting && !nudged) {
-                            nudged = true
-                            stage("reconnectNow requested")
-                            engine.reconnectNow()
+                        engine.onNetworkAvailable()
+                        val connectsBefore = engine.connectCount
+                        var nudgeSent = false
+                        // OpenVPN that already knows its link is down retries by itself the moment the hold is
+                        // released; another signal would throw away a connection that is being made. Only a link
+                        // OpenVPN still believes is up (a dead TCP socket after a network switch) needs one nudge.
+                        if (!nudged) {
+                            nudgeSent = engine.requestSoftRestart("the old link may be dead after the network returned")
+                            if (nudgeSent) {
+                                nudged = true
+                                stage("OpenVPN still believes the old link is up, soft restart (SIGUSR1) sent")
+                            }
                         }
-                        if (selfRecovered(engine, 10_000L)) {
+                        if (selfRecovered(engine, 10_000L, if (nudgeSent) connectsBefore else -1)) {
                             stage("OpenVPN reports connected, checking that traffic flows")
                             if (tunnelCarriesTraffic(engine)) {
                                 stage("traffic through the tunnel confirmed, same OpenVPN program")
                                 outageOver()
                                 VpnStatus.log("OpenVPN reconnected by itself")
+                                VpnStatus.set(VpnState.Connected(profile.id, profile.name, proofMs))
                                 liveKey = now
                                 reconnectingSince = 0L
                                 internetBackAt = 0L
@@ -1161,14 +1231,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
                             // The internet works again. OpenVPN normally reconnects within a few seconds on its own and
                             // keeps its tunnel; only if it has not by then is it started fresh.
                             val at = SystemClock.elapsedRealtime()
-                            if (internetBackAt == 0L) {
-                                internetBackAt = at
-                                if (!nudged) {
-                                    nudged = true
-                                    stage("reconnectNow requested (the internet works but OpenVPN is still retrying)")
-                                    engine.reconnectNow()
-                                }
-                            }
+                            if (internetBackAt == 0L) internetBackAt = at
+                            engine.releasePendingHold()
+                            // OpenVPN is already reconnecting by itself. A signal now would only throw away the handshake it
+                            // is in the middle of, so it gets until the 10 s limit below and is then started again.
                             if (at - internetBackAt >= 10_000L) {
                                 VpnStatus.log("The internet is back but OpenVPN did not reconnect, restarting it")
                                 networkProblem = true
@@ -1184,9 +1250,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
                     reconnectingSince = 0L
                     internetBackAt = 0L
                     nudged = false
-                    val probe = waitOrNetworkEvent { Prober.probe(null, PROBE_TIMEOUT_MS) }
+                    val probe = waitOrNetworkEvent { boundTunnelProbe() }
                     if (probe.interrupted) { pendingEvent = true; continue }
-                    val ms = probe.value
+                    val ms = (probe.value as? Proof.Ok)?.ms
                     if (ms != null) {
                         failures = 0
                         VpnStatus.set(VpnState.Connected(profile.id, profile.name, ms))
@@ -1225,40 +1291,38 @@ class SmartVpnService : VpnService(), PlatformInterface {
      * True when OpenVPN, which already knows its link to the server is down, brings it back by itself within [ms].
      * When it does not know (nothing was reported), this is false and the caller restarts it as before.
      */
-    private suspend fun selfRecovered(engine: OpenVpnEngine, ms: Long): Boolean {
-        if (!engine.reconnecting) return false
+    private suspend fun selfRecovered(engine: OpenVpnEngine, ms: Long, connectsBefore: Int = -1): Boolean {
+        // [connectsBefore] >= 0: we just told a link that still looked up to reconnect, so wait for a NEW connection.
+        if (connectsBefore < 0 && !engine.reconnecting) return false
         val deadline = SystemClock.elapsedRealtime() + ms
         while (currentCoroutineContext().isActive) {
             val left = deadline - SystemClock.elapsedRealtime()
             if (left <= 0L) return false
-            withTimeoutOrNull(minOf(left, 500L)) { ovpnEvents.receive() }
+            withTimeoutOrNull(minOf(left, 1_000L)) { ovpnEvents.receive() }
             if (engine.ended || engine.failure != null) return false
-            if (!engine.reconnecting && engine.connected) return true
+            if (connectsBefore >= 0) {
+                if (engine.connectCount > connectsBefore && !engine.reconnecting) return true
+            } else if (!engine.reconnecting && engine.connected) return true
         }
         return false
     }
 
     /**
-     * Proof that a request made now really goes through OpenVPN's tunnel: the test request must move OpenVPN's own
-     * byte counters. A request that leaves around a tunnel without routes would succeed too, so "the test worked"
-     * alone proves nothing.
+     * True only when a connection bound to the VPN network was answered (see [boundTunnelProbe]). There is no fallback
+     * to an unbound test or to byte counters: those can succeed while the tunnel carries nothing, which would show a
+     * false "Connected". A failed or impossible proof is reported in the log and the caller treats it as "no traffic".
      */
     private suspend fun tunnelCarriesTraffic(engine: OpenVpnEngine): Boolean {
-        withContext(Dispatchers.IO) { engine.setByteCount(1) }
-        try {
-            delay(1_100)
-            val before = ovpnBytesTotal
-            val ms = withContext(Dispatchers.IO) { Prober.probe(null, PROBE_TIMEOUT_MS) } ?: return false
-            val until = SystemClock.elapsedRealtime() + 2_500L
-            while (SystemClock.elapsedRealtime() < until) {
-                if (ovpnBytesTotal - before >= 400L) return true
-                delay(250)
-            }
-            VpnStatus.log("The test request worked (${ms} ms) but did not pass through the tunnel")
-            return false
-        } finally {
-            withContext(Dispatchers.IO + NonCancellable) { engine.setByteCount(if (screenOn()) 2 else 0) }
+        proofMs = -1L
+        val proof = withContext(Dispatchers.IO) { confirmTunnelTraffic() }
+        if (proof is Proof.Ok) {
+            proofMs = proof.ms
+            stage("traffic confirmed: ${proof.how} in ${proof.ms} ms")
+            recordConnectedNetwork(engine)
+            return true
         }
+        stage("traffic NOT confirmed: ${describeProof(proof)}")
+        return false
     }
 
     private class Waited<T>(val value: T?, val interrupted: Boolean)
@@ -1285,6 +1349,184 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
     @Volatile private var ovpnBytesTotal = 0L
 
+    /** Milliseconds the last bound proof took; -1 when the last confirmation used the byte counter instead. */
+    @Volatile private var proofMs = -1L
+
+    private sealed interface Proof {
+        /** A bound connection was answered [ms] after it started; [how] says by whom (connected, or reset by the far end). */
+        class Ok(val ms: Long, val how: String) : Proof
+        /** The test connections could be made but none was answered. */
+        object NoTraffic : Proof
+        /** The test itself could not be done (no VPN network to bind to, bind refused, no route to the test addresses). */
+        class CannotVerify(val reason: String) : Proof
+    }
+
+    private fun describeProof(proof: Proof): String = when (proof) {
+        is Proof.Ok -> "${proof.how} in ${proof.ms} ms"
+        is Proof.NoTraffic -> "no test connection through the tunnel was answered"
+        is Proof.CannotVerify -> "cannot verify: ${proof.reason}"
+    }
+
+    /** One try, and one more 300 ms later if it failed (the VPN network can need a moment to show up in Android). */
+    private fun confirmTunnelTraffic(): Proof {
+        val first = boundTunnelProbe()
+        if (first is Proof.Ok) return first
+        try { Thread.sleep(300) } catch (e: InterruptedException) { return first }
+        return boundTunnelProbe()
+    }
+
+    /**
+     * What the proof shows: a TCP connection from a socket pinned to the VPN's own Network (Network.bindSocket, never
+     * protect()ed, and this app is not excluded from the tunnel in OpenVPN mode) was ANSWERED by a far-away address,
+     * either with SYN-ACK or with a reset. Such a socket can only leave through the tunnel interface, so the answer
+     * went phone -> tun -> OpenVPN -> server -> internet and back. If the tunnel has no route, Android fails the
+     * connect at once instead of using the ISP, so it cannot pass by going around the VPN.
+     *
+     * What it does NOT show: that DNS works, that IPv6 works, that routes other than the ones to the test addresses
+     * exist, that big packets pass (MTU), that data keeps flowing after the handshake, or that other apps' sockets are
+     * routed the same way. It also is not a check of the public IP.
+     *
+     * The result is explicit: [Proof.Ok], [Proof.NoTraffic] or [Proof.CannotVerify]; bindSocket failures, timeouts and
+     * "no route" are counted and logged separately.
+     */
+    @Suppress("DEPRECATION")
+    private fun boundTunnelProbe(): Proof {
+        val vpnNetworks = connectivity.allNetworks.filter {
+            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+        if (vpnNetworks.isEmpty()) {
+            DiagnosticLog.event("PROOF", "cannot verify: no VPN network is visible to Android, nothing to bind a test connection to")
+            return Proof.CannotVerify("no VPN network is visible to Android")
+        }
+        class Target(val net: Network, val host: String, val port: Int)
+        val targets = ArrayList<Target>()
+        for (net in vpnNetworks) {
+            for (host in listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")) targets.add(Target(net, host, 443))
+            // The tunnel's own DNS servers also answer on TCP 53, which covers a tunnel that does not route the public ones.
+            connectivity.getLinkProperties(net)?.dnsServers.orEmpty()
+                .filterIsInstance<java.net.Inet4Address>().mapNotNull { it.hostAddress }.take(2)
+                .forEach { targets.add(Target(net, it, 53)) }
+        }
+        class Hit(val ms: Long, val how: String)
+        val hits = java.util.concurrent.LinkedBlockingQueue<Hit>()
+        val sockets = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
+        val done = java.util.concurrent.CountDownLatch(targets.size)
+        val bindFailures = java.util.concurrent.atomic.AtomicInteger()
+        val timeouts = java.util.concurrent.atomic.AtomicInteger()
+        val noRoute = java.util.concurrent.atomic.AtomicInteger()
+        val other = java.util.concurrent.atomic.AtomicInteger()
+        val bindError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        for (t in targets) {
+            Thread({
+                val socket = java.net.Socket()
+                sockets.add(socket)
+                try {
+                    val bound = try {
+                        t.net.bindSocket(socket)
+                        true
+                    } catch (e: Exception) {
+                        bindFailures.incrementAndGet()
+                        bindError.compareAndSet(null, "${e.javaClass.simpleName}: ${e.message}")
+                        false
+                    }
+                    if (bound) {
+                        val started = SystemClock.elapsedRealtime()
+                        try {
+                            socket.connect(java.net.InetSocketAddress(t.host, t.port), 2_500)
+                            hits.offer(Hit(SystemClock.elapsedRealtime() - started, "connection to ${t.host}:${t.port} through the VPN network answered"))
+                        } catch (e: java.net.SocketTimeoutException) {
+                            timeouts.incrementAndGet()
+                        } catch (e: java.net.ConnectException) {
+                            val m = e.message.orEmpty()
+                            when {
+                                m.contains("refused", true) || m.contains("ECONNREFUSED") ->
+                                    hits.offer(Hit(SystemClock.elapsedRealtime() - started, "${t.host}:${t.port} answered with a reset through the VPN network"))
+                                m.contains("unreachable", true) || m.contains("ENETUNREACH") || m.contains("EHOSTUNREACH") -> noRoute.incrementAndGet()
+                                else -> other.incrementAndGet()
+                            }
+                        } catch (e: Exception) {
+                            other.incrementAndGet()
+                        }
+                    }
+                } finally {
+                    try { socket.close() } catch (e: Exception) { }
+                    done.countDown()
+                }
+            }, "tunnel-proof").start()
+        }
+        val deadline = SystemClock.elapsedRealtime() + 2_800L
+        var hit: Hit? = null
+        try {
+            while (hit == null) {
+                hit = hits.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (hit != null || done.count == 0L || SystemClock.elapsedRealtime() >= deadline) break
+            }
+        } catch (e: InterruptedException) { /* answer with what is known */ }
+        if (hit == null) hit = hits.poll()
+        for (sock in sockets) { try { sock.close() } catch (e: Exception) { } }
+        val counts = "vpnNetworks=${vpnNetworks.size} targets=${targets.size} bindFailures=${bindFailures.get()} timeouts=${timeouts.get()} noRoute=${noRoute.get()} other=${other.get()}"
+        if (hit != null) {
+            DiagnosticLog.event("PROOF", "${hit.how} in ${hit.ms} ms ($counts)")
+            return Proof.Ok(hit.ms, hit.how)
+        }
+        if (bindFailures.get() == targets.size) {
+            val why = "bindSocket failed on every attempt (${bindError.get()})"
+            DiagnosticLog.event("PROOF", "cannot verify: $why ($counts)")
+            return Proof.CannotVerify(why)
+        }
+        if (bindFailures.get() + noRoute.get() == targets.size) {
+            val why = "the tunnel has no route to any test address (split tunnel?)"
+            DiagnosticLog.event("PROOF", "cannot verify: $why ($counts)")
+            return Proof.CannotVerify(why)
+        }
+        DiagnosticLog.event("PROOF", "no bound connection through the VPN network was answered ($counts)")
+        return Proof.NoTraffic
+    }
+
+    /** The physical network the OpenVPN socket lives on, found by the local address OpenVPN reported. */
+    @Volatile private var connectedNetwork: Network? = null
+
+    /** Set when that network went away; the watch loop then restarts the link even if the network came back at once. */
+    @Volatile private var linkLost = false
+
+    @Suppress("DEPRECATION")
+    private fun networkOwning(ip: String): Network? = connectivity.allNetworks.firstOrNull { n ->
+        connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+            connectivity.getLinkProperties(n)?.linkAddresses?.any { it.address.hostAddress == ip } == true
+    }
+
+    private fun recordConnectedNetwork(engine: OpenVpnEngine) {
+        val ip = engine.localSocketIp
+        val owner = if (ip != null) networkOwning(ip) else null
+        connectedNetwork = owner
+        VpnStatus.log(
+            "OpenVPN socket: local ${ip ?: "?"} to server ${engine.remoteSocketIp ?: "?"}, " +
+                (if (owner != null) "on ${describeNetwork(owner)}" else "no physical network owns that address"),
+        )
+        val preferred = pickBestNetwork()
+        if (owner != null && preferred != null && owner != preferred) {
+            VpnStatus.log("note: the preferred network is ${describeNetwork(preferred)}, OpenVPN's socket is on another one")
+        }
+    }
+
+    /** "net 123 wifi iface=wlan0 ip=192.168.1.5 validated=true", for the log. */
+    private fun describeNetwork(network: Network): String {
+        val caps = connectivity.getNetworkCapabilities(network)
+        val properties = connectivity.getLinkProperties(network)
+        val transport = when {
+            caps == null -> "gone"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            else -> "other"
+        }
+        val ip = properties?.linkAddresses?.map { it.address }
+            ?.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }?.hostAddress ?: "-"
+        val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        return "net ${network.networkHandle} $transport iface=${properties?.interfaceName ?: "-"} ip=$ip validated=$validated"
+    }
+
     // Timeline of a network outage, to measure where the time goes: every line says how long after the network came
     // back it happened. Cleared when traffic through the tunnel is confirmed again.
     @Volatile private var netLostAt = 0L
@@ -1299,7 +1541,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
         VpnStatus.log("[$tag] $text")
     }
-    private fun outageOver() { netLostAt = 0L; netBackAt = 0L; tcpAttempts = 0 }
+    private fun outageOver() { netLostAt = 0L; netBackAt = 0L; tcpAttempts = 0; linkLost = false }
 
     private fun onOvpnBytes(down: Long, up: Long) {
         ovpnBytesTotal = down + up
@@ -1888,10 +2130,24 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
-        return usable.firstOrNull {
-            connectivity.getNetworkCapabilities(it)
-                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        } ?: usable.firstOrNull()
+        // Android's own default is the validated network with the best transport. The API that names it directly while
+        // a VPN is up is not used (not verifiable here), so the same order is applied: validated first, then ethernet,
+        // wifi, cellular; the network handle only breaks ties so the choice does not flip between calls.
+        return usable.minWithOrNull(
+            compareBy<Network>(
+                { if (connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) 0 else 1 },
+                { transportRank(connectivity.getNetworkCapabilities(it)) },
+                { it.networkHandle },
+            ),
+        )
+    }
+
+    private fun transportRank(caps: NetworkCapabilities?): Int = when {
+        caps == null -> 9
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+        else -> 3
     }
 
     private fun notifyDefaultInterface(listener: InterfaceUpdateListener, network: Network) {
