@@ -85,7 +85,16 @@ class HealthPolicyTest {
 
     @Test
     fun customSettingsAreHonored() {
-        val history = (0 until 3).map { Attempt(if (it % 2 == 0) "wifi:a" else "cell:1", HARD_FAIL, it * DAY) }
+        // 3 failures across 2 networks, spanning the default 3-day minSpanMs exactly (0 .. 3*DAY) -- the earlier
+        // version of this test only varied `it * DAY` for 3 iterations (0, DAY, 2*DAY), a 2-day span that fails the
+        // *default* Settings' minSpanMs check on its own regardless of failureThreshold, so overriding only
+        // failureThreshold here could never pass; the span must also be covered to isolate what this test means to
+        // check (that a custom failureThreshold is honored), rather than smuggling in an unmet span requirement too.
+        val history = listOf(
+            Attempt("wifi:a", HARD_FAIL, 0L),
+            Attempt("cell:1", HARD_FAIL, DAY),
+            Attempt("wifi:a", HARD_FAIL, 3 * DAY),
+        )
         assertFalse(HealthPolicy.shouldQuarantine(history)) // default threshold is 5
         assertTrue(HealthPolicy.shouldQuarantine(history, HealthPolicy.Settings(failureThreshold = 3)))
     }
