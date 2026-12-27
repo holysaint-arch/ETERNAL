@@ -40,6 +40,9 @@ import app.smartvpn.data.isCisco
 import app.smartvpn.data.usableProfiles
 import app.smartvpn.data.Profile
 import app.smartvpn.data.ProfileStore
+import app.smartvpn.data.ProfileHealth
+import app.smartvpn.data.QuarantineStore
+import app.smartvpn.data.AttemptResult
 import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.libbox.Libbox
@@ -207,6 +210,8 @@ class SmartVpnService : VpnService(), PlatformInterface {
         connectivity = getSystemService(ConnectivityManager::class.java)
         ProfileStore.init(this)
         NetworkMemory.init(this)
+        ProfileHealth.init(this)
+        QuarantineStore.init(this)
         ShareSettings.init(this)
         AppSettings.init(this)
         UserPrefs.init(this)
@@ -442,10 +447,16 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
     }
 
-    /** Checks every server's config with sing-box itself, so one bad server cannot break the others. */
-    private fun prepareEntries(all: List<Profile>): List<Entry> {
+    /**
+     * Checks every server's config with sing-box itself, so one bad server cannot break the others.
+     * [selectedId] is the user's fixed pick, if any -- it is never auto-quarantined by this check (HealthPolicy
+     * exempts a selected/connected/recent/tunnel/Cisco profile), only excluded from this one attempt, since a
+     * config that fails sing-box's own validation genuinely cannot connect regardless of who picked it.
+     */
+    private fun prepareEntries(all: List<Profile>, selectedId: String? = null): List<Entry> {
         LibboxSetup.ensure(this)
         val result = mutableListOf<Entry>()
+        val connectedId = (VpnStatus.state.value as? VpnState.Connected)?.profileId
         for (profile in all) {
             val tag = "s${result.size}"
             // A config that was already checked in this run is not checked again, so a reconnect with many
@@ -468,8 +479,16 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 result.add(Entry(profile, tag))
             } catch (e: Throwable) {
                 checkedConfigs[cacheKey] = false
-                VpnStatus.log("Skipped ${profile.name}: ${e.message ?: e.javaClass.simpleName}")
+                val reason = e.message ?: e.javaClass.simpleName
+                VpnStatus.log("Skipped ${profile.name}: $reason")
                 DiagnosticLog.error("ERROR", "Config check failed for ${profile.name}", e)
+                // A rejection here is deterministic and network-independent (the config itself does not satisfy
+                // the engine running today), unlike a live connection failure, so it bypasses HealthPolicy's
+                // multi-network/multi-day streak gate (built for flaky live attempts) and is quarantined at once.
+                // The profile is never deleted from ProfileStore and can always be restored from the quarantine list.
+                if (!HealthPolicy.isExempt(profile, selectedId, connectedId)) {
+                    QuarantineStore.add(profile.id, profile.name, "Rejected by the engine: $reason")
+                }
             }
         }
         return result
@@ -676,9 +695,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
             fail("Cisco configs open in Cisco Secure Client", block = false)
             return Outcome.CONFIG_ERROR
         }
-        // Smart Connect uses the configs switched on in Settings and the TCP/UDP choice;
-        // a picked config is used exactly as picked.
-        val pool = if (smart) usableProfiles(everything, settings) else listOf(pick!!)
+        // Smart Connect uses the configs switched on in Settings, the TCP/UDP choice, and skips anything
+        // HealthPolicy already quarantined as dead. A picked config is used exactly as picked -- quarantine never
+        // blocks a fixed choice, it only keeps Smart Connect from endlessly retrying a server judged not working.
+        val quarantined = QuarantineStore.all().map { it.profileId }.toSet()
+        val pool = if (smart) usableProfiles(everything, settings, quarantined) else listOf(pick!!)
         if (pool.isEmpty()) {
             fail("No config matches your Settings (check the config list and TCP/UDP)", block = false)
             return Outcome.CONFIG_ERROR
@@ -687,7 +708,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
         val budgetMs = if (settings.timeoutSec == 0) Long.MAX_VALUE else settings.timeoutSec * 1000L
         val startedAt = SystemClock.elapsedRealtime()
-        val others = if (smart) emptyList() else usableProfiles(everything, settings).filter { it.id != pick!!.id }
+        val others = if (smart) emptyList() else usableProfiles(everything, settings, quarantined).filter { it.id != pick!!.id }
         val useFallback = !smart && UserPrefs.state.value.fallback && others.isNotEmpty()
 
         // Phase 1: the pick. With a fallback available it gets half of the time limit (20 s when unlimited).
@@ -731,7 +752,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 if (outcome == SessionEnd.CANCELLED) return Outcome.CANCELLED
             }
             if (VpnStatus.state.value !is VpnState.Connected && ovpnPool.isNotEmpty()) {
-                val outcome = tryOpenVpn(ovpnPool, networkKey, timeLeft())
+                val outcome = tryOpenVpn(ovpnPool, networkKey, timeLeft(), selectedId)
                 if (outcome == SessionEnd.CONNECTED_THEN_LOST) return Outcome.LOST
                 if (outcome == SessionEnd.CANCELLED) return Outcome.CANCELLED
             }
@@ -765,7 +786,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             stopHelper()
             return SessionEnd.NO_SERVER
         }
-        val list = withContext(Dispatchers.IO) { prepareEntries(ready) }
+        val list = withContext(Dispatchers.IO) { prepareEntries(ready, selectedId) }
         if (list.isEmpty()) { stopHelper(); return SessionEnd.NO_SERVER }
         val fixed = if (smart) null else list.firstOrNull { it.profile.id == selectedId }
         if (!smart && fixed == null) { stopHelper(); return SessionEnd.NO_SERVER }
@@ -788,13 +809,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
         val pingMs = timeLeftMs.coerceIn(3000L, 5000L).toInt()
         var current: Entry? =
-            if (smart) chooseFastest(list, networkKey, null, pingMs, measureSpeed = true) else verifyFixed(start, networkKey)
+            if (smart) chooseFastest(list, networkKey, null, pingMs, measureSpeed = true, selectedId)
+            else verifyFixed(start, networkKey, selectedId)
         if (current == null) {
             withContext(Dispatchers.IO) { stopBox() }
             return SessionEnd.NO_SERVER
         }
         announce(current)
-        watchSingbox(list, current, smart)
+        watchSingbox(list, current, smart, selectedId)
         return SessionEnd.CONNECTED_THEN_LOST
     }
 
@@ -815,7 +837,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     }
 
     /** Watches the live sing-box connection until it is lost for good (then fails) or the user stops it. */
-    private suspend fun watchSingbox(list: List<Entry>, first: Entry, smart: Boolean) {
+    private suspend fun watchSingbox(list: List<Entry>, first: Entry, smart: Boolean, selectedId: String?) {
         var current = first
         var failures = 0
         var gaveUpWaiting = false
@@ -849,13 +871,26 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 // After the network returns, a healthy engine answers within a second or two. If it does not, its old
                 // server connection is dead: restart the engine at once (like the OpenVPN app does) instead of waiting.
                 val back = quickRecover(quickProxy, isTunnel, if (isTunnel) 60_000L else 4_000L)
-                if (back != null) {
+                // The local proxy answering is necessary but not sufficient: it only proves sing-box's own loopback
+                // inbound can reach the outbound, not that the Android TUN interface real app traffic uses is
+                // actually carrying anything. A real, OS-level, VPN-network-bound connection must also be answered
+                // before this is shown as Connected again (see confirmTunnelTraffic/boundTunnelProbe).
+                val recoverProof = if (back != null) tunnelProvenEndToEnd() else null
+                if (recoverProof is Proof.Ok) {
                     failures = 0
                     gaveUpWaiting = false
-                    VpnStatus.set(VpnState.Connected(current.profile.id, current.profile.name, back))
+                    VpnStatus.set(VpnState.Connected(current.profile.id, current.profile.name, back!!))
                     updateNotification(null)
                     VpnStatus.log("Connection is back")
                     continue
+                }
+                if (recoverProof != null) {
+                    // This specific case (loopback recovered, real tunnel didn't) used to be silently absorbed by the
+                    // restart below with no health record at all -- recorded now so a profile that keeps doing this
+                    // can eventually be quarantined, the same as every other real failure.
+                    networkKey = NetworkKey.current(this)
+                    recordHealth(current.profile.id, current.profile.name, networkKey, recoverProof.toAttemptResult(), selectedId)
+                    VpnStatus.log("The local test recovered but the VPN tunnel itself is not carrying traffic yet, treating it as still down")
                 }
                 if (noNetwork()) continue
                 if (!isTunnel) {
@@ -868,7 +903,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
 
             if (reason == Wake.RETEST && smart) {
                 networkKey = NetworkKey.current(this)
-                val better = chooseFastest(list, networkKey, null, 5000, measureSpeed = true)
+                val better = chooseFastest(list, networkKey, null, 5000, measureSpeed = true, selectedId)
                 if (better == null) {
                     withContext(Dispatchers.IO) { stopBox() }
                     VpnStatus.log("None of the configs worked")
@@ -925,13 +960,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
             // The connection stopped carrying traffic.
             networkKey = NetworkKey.current(this)
             NetworkMemory.record(networkKey, current.profile.id, false)
+            recordHealth(current.profile.id, current.profile.name, networkKey, AttemptResult.HARD_FAIL, selectedId)
             if (!smart) {
                 withContext(Dispatchers.IO) { stopBox() }
                 VpnStatus.log("Connection lost")
                 return
             }
             VpnStatus.log("Connection lost on ${current.profile.name}, testing the others")
-            val next = chooseFastest(list, networkKey, current, 5000)
+            val next = chooseFastest(list, networkKey, current, 5000, selectedId = selectedId)
             if (next == null) {
                 withContext(Dispatchers.IO) { stopBox() }
                 VpnStatus.log("None of the configs worked on this network")
@@ -948,7 +984,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
     private var ovpn: OpenVpnEngine? = null
 
     /** Tries each OpenVPN server in turn. Returns when connected-and-lost, cancelled, or none worked. */
-    private suspend fun tryOpenVpn(pool: List<Profile>, networkKey: String, timeLeftMs: Long): SessionEnd {
+    private suspend fun tryOpenVpn(pool: List<Profile>, networkKey: String, timeLeftMs: Long, selectedId: String?): SessionEnd {
         if (!OpenVpnEngine.isAvailable(this)) {
             VpnStatus.log("OpenVPN engine is not included in this build")
             return SessionEnd.NO_SERVER
@@ -1023,6 +1059,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             if (!engine.connected) {
                 VpnStatus.log("OpenVPN ${profile.name}: ${engine.failure ?: "no answer in time"}")
                 NetworkMemory.record(networkKey, profile.id, false)
+                recordHealth(profile.id, profile.name, networkKey, AttemptResult.HARD_FAIL, selectedId)
                 withContext(Dispatchers.IO) { engine.stop() }
                 ovpn = null
                 continue
@@ -1035,7 +1072,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
             val latency = (proof as? Proof.Ok)?.ms
             if (latency == null) {
                 VpnStatus.log("OpenVPN ${profile.name}: connected but traffic could not be confirmed (${describeProof(proof)}), not shown as Connected")
-                if (proof is Proof.NoTraffic) NetworkMemory.record(networkKey, profile.id, false)
+                if (proof is Proof.NoTraffic) {
+                    NetworkMemory.record(networkKey, profile.id, false)
+                    recordHealth(profile.id, profile.name, networkKey, AttemptResult.HARD_FAIL, selectedId)
+                } else {
+                    // CannotVerify (no VPN network visible yet, bind refused, no route to the test addresses) says
+                    // nothing about this server -- it is an environment/timing problem, not a dead config.
+                    recordHealth(profile.id, profile.name, networkKey, AttemptResult.INCONCLUSIVE, selectedId)
+                }
                 withContext(Dispatchers.IO) { engine.stop() }
                 ovpn = null
                 continue
@@ -1303,7 +1347,13 @@ class SmartVpnService : VpnService(), PlatformInterface {
             }
             if (!currentCoroutineContext().isActive) return SessionEnd.CANCELLED
             // A dropped network says nothing about the server, so it does not count against it.
-            if (!networkProblem) NetworkMemory.record(networkKey, profile.id, false) else quickRestart = true
+            if (!networkProblem) {
+                NetworkMemory.record(networkKey, profile.id, false)
+                recordHealth(profile.id, profile.name, networkKey, AttemptResult.HARD_FAIL, selectedId)
+            } else {
+                quickRestart = true
+                recordHealth(profile.id, profile.name, networkKey, AttemptResult.INCONCLUSIVE, selectedId)
+            }
             withContext(Dispatchers.IO) { engine.stop(fast = networkProblem) }
             ovpn = null
             withContext(Dispatchers.IO) { stopBox() }
@@ -1366,6 +1416,41 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
         stage("traffic NOT confirmed: ${describeProof(proof)}")
         return false
+    }
+
+    /**
+     * Engine-agnostic end-to-end check: the real proof a socket bound to the actual Android VPN network (whichever
+     * engine populated it) got an answer. This is the sing-box path's equivalent of [tunnelCarriesTraffic] -- the
+     * loopback proxy probe (selectAndProbe/ClashClient) proves the selected server itself is reachable, never that
+     * app traffic is actually going through the TUN interface (ETERNAL's own process is excluded from the tunnel by
+     * addDisallowedApplication in openTun, so a socket explicitly bound to the VPN network is the only honest test).
+     * Returns the full [Proof] (not just a boolean) so callers can tell a real failure ([Proof.NoTraffic]) apart from
+     * an inconclusive one ([Proof.CannotVerify], e.g. the VPN network briefly not visible yet) the same way
+     * [tryOpenVpn] already does -- conflating the two was how a profile could be blamed for an environment problem.
+     */
+    private suspend fun tunnelProvenEndToEnd(): Proof = withContext(Dispatchers.IO) { confirmTunnelTraffic() }
+
+    /** The AttemptResult a raw [Proof] maps to, for health tracking. [Proof.Ok] resets a profile's failure streak. */
+    private fun Proof.toAttemptResult(): AttemptResult = when (this) {
+        is Proof.Ok -> AttemptResult.SUCCESS
+        is Proof.CannotVerify -> AttemptResult.INCONCLUSIVE
+        Proof.NoTraffic -> AttemptResult.HARD_FAIL
+    }
+
+    /**
+     * Records one real connection-attempt outcome for health tracking (see HealthPolicy/ProfileHealth). A HARD_FAIL
+     * that is not exempt (selected, connected, recently added, a tunnel/Cisco entry) and earns automatic quarantine
+     * under HealthPolicy is moved to QuarantineStore -- never deleted, always restorable from there.
+     */
+    private fun recordHealth(profileId: String, profileName: String, networkKey: String, result: AttemptResult, selectedId: String?) {
+        ProfileHealth.record(profileId, networkKey, result)
+        if (result != AttemptResult.HARD_FAIL) return
+        val connectedId = (VpnStatus.state.value as? VpnState.Connected)?.profileId
+        val profile = ProfileStore.find(profileId) ?: return
+        if (HealthPolicy.isExempt(profile, selectedId, connectedId)) return
+        if (HealthPolicy.shouldQuarantine(ProfileHealth.history(profileId))) {
+            QuarantineStore.add(profileId, profileName, "Failed to connect repeatedly across multiple networks over several days")
+        }
     }
 
     private class Waited<T>(val value: T?, val interrupted: Boolean)
@@ -1444,10 +1529,14 @@ class SmartVpnService : VpnService(), PlatformInterface {
         class Target(val net: Network, val host: String, val port: Int)
         val targets = ArrayList<Target>()
         for (net in vpnNetworks) {
-            for (host in listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")) targets.add(Target(net, host, 443))
+            // IPv4 and IPv6 public resolvers both, so a tunnel with no IPv4 route at all (IPv6-only) still has a real
+            // target to prove itself against, instead of being unable to ever reach Proof.Ok.
+            for (host in listOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "2606:4700:4700::1111", "2001:4860:4860::8888")) {
+                targets.add(Target(net, host, 443))
+            }
             // The tunnel's own DNS servers also answer on TCP 53, which covers a tunnel that does not route the public ones.
             connectivity.getLinkProperties(net)?.dnsServers.orEmpty()
-                .filterIsInstance<java.net.Inet4Address>().mapNotNull { it.hostAddress }.take(2)
+                .mapNotNull { it.hostAddress }.take(3)
                 .forEach { targets.add(Target(net, it, 53)) }
         }
         class Hit(val ms: Long, val how: String)
@@ -1495,7 +1584,10 @@ class SmartVpnService : VpnService(), PlatformInterface {
                     try { socket.close() } catch (e: Exception) { }
                     done.countDown()
                 }
-            }, "tunnel-proof").start()
+                // Daemon: a straggler that is still inside connect() after this function has already returned its
+                // Proof (the early-exit path below does not wait for every thread) must never be able to keep the
+                // app's process alive on its own; it still self-terminates within its own 2.5 s connect timeout.
+            }, "tunnel-proof").apply { isDaemon = true }.start()
         }
         val deadline = SystemClock.elapsedRealtime() + 2_800L
         var hit: Hit? = null
@@ -1504,7 +1596,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 hit = hits.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS)
                 if (hit != null || done.count == 0L || SystemClock.elapsedRealtime() >= deadline) break
             }
-        } catch (e: InterruptedException) { /* answer with what is known */ }
+        } catch (e: InterruptedException) {
+            // Answer with what is known, but do not swallow the interrupt: restore the flag so anything that relies
+            // on it (a future runInterruptible wrapper, or code higher up checking isInterrupted) still sees it.
+            Thread.currentThread().interrupt()
+        }
         if (hit == null) hit = hits.poll()
         for (sock in sockets) { try { sock.close() } catch (e: Exception) { } }
         val counts = "vpnNetworks=${vpnNetworks.size} targets=${targets.size} bindFailures=${bindFailures.get()} timeouts=${timeouts.get()} noRoute=${noRoute.get()} other=${other.get()}"
@@ -1512,18 +1608,26 @@ class SmartVpnService : VpnService(), PlatformInterface {
             DiagnosticLog.event("PROOF", "${hit.how} in ${hit.ms} ms ($counts)")
             return Proof.Ok(hit.ms, hit.how)
         }
-        if (bindFailures.get() == targets.size) {
-            val why = "bindSocket failed on every attempt (${bindError.get()})"
-            DiagnosticLog.event("PROOF", "cannot verify: $why ($counts)")
-            return Proof.CannotVerify(why)
+        // The counts-to-verdict decision itself is a pure function (see ProofClassification) so it can be unit-tested
+        // without real sockets; a bind-failure reason string from this specific attempt is appended here since the
+        // pure classifier only knows the bind-failure count, not which exception caused it.
+        when (val verdict = ProofClassification.classify(
+            targets = targets.size,
+            bindFailures = bindFailures.get(),
+            noRoute = noRoute.get(),
+            timeouts = timeouts.get(),
+            other = other.get(),
+        )) {
+            is ProofClassification.Verdict.CannotVerify -> {
+                val why = if (verdict.why.startsWith("bindSocket failed")) "${verdict.why} (${bindError.get()})" else verdict.why
+                DiagnosticLog.event("PROOF", "cannot verify: $why ($counts)")
+                return Proof.CannotVerify(why)
+            }
+            ProofClassification.Verdict.NoTraffic -> {
+                DiagnosticLog.event("PROOF", "no bound connection through the VPN network was answered ($counts)")
+                return Proof.NoTraffic
+            }
         }
-        if (bindFailures.get() + noRoute.get() == targets.size) {
-            val why = "the tunnel has no route to any test address (split tunnel?)"
-            DiagnosticLog.event("PROOF", "cannot verify: $why ($counts)")
-            return Proof.CannotVerify(why)
-        }
-        DiagnosticLog.event("PROOF", "no bound connection through the VPN network was answered ($counts)")
-        return Proof.NoTraffic
     }
 
     /** The physical network the OpenVPN socket lives on, found by the local address OpenVPN reported. */
@@ -1613,6 +1717,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         avoid: Entry?,
         pingMs: Int = 5000,
         measureSpeed: Boolean = false,
+        selectedId: String? = null,
     ): Entry? {
         val api = clash ?: return null
         VpnStatus.set(VpnState.Connecting("Testing ${list.size} server(s)"))
@@ -1633,6 +1738,18 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val ranked = list.filter { result.containsKey(it.tag) }.sortedBy { result[it.tag] }
         val order = if (avoid != null) ranked.filter { it != avoid } + ranked.filter { it == avoid } else ranked
         VpnStatus.log("${ranked.size} of ${list.size} servers answered")
+
+        // Every candidate this round that actually reached a real pass/fail verdict (not "never answered ping" --
+        // those never get this far at all), so a batch where most of them failed can be blamed on the network
+        // instead of quarantining every server in it one by one (see HealthPolicy.massFailureSuppresses).
+        val batchOutcomes = mutableListOf<AttemptResult>()
+        fun recordBatchOutcome(profile: Profile, raw: AttemptResult) {
+            val effective = if (raw == AttemptResult.HARD_FAIL && HealthPolicy.massFailureSuppresses(batchOutcomes + raw)) {
+                AttemptResult.INCONCLUSIVE
+            } else raw
+            batchOutcomes.add(raw)
+            recordHealth(profile.id, profile.name, networkKey, effective, selectedId)
+        }
 
         // Ping is not speed. Among the few servers with similar ping, a short download decides which is fastest.
         if (measureSpeed && avoid == null && ranked.size >= 2) {
@@ -1655,13 +1772,22 @@ class SmartVpnService : VpnService(), PlatformInterface {
                 }
                 if (winner != null) {
                     val ok = withContext(Dispatchers.IO) { selectAndProbe(api, winner) }
-                    if (ok != null) {
+                    // A local-proxy answer alone never earns Connected: the test traffic above never touched the
+                    // Android TUN interface (this app's own process is excluded from the tunnel). Only a socket bound
+                    // to the real VPN network, as tunnelProvenEndToEnd checks, proves app traffic actually crosses it.
+                    val winnerProof = if (ok != null) tunnelProvenEndToEnd() else null
+                    if (winnerProof is Proof.Ok) {
                         list.filter { !result.containsKey(it.tag) }.forEach {
                             NetworkMemory.record(networkKey, it.profile.id, false)
                         }
                         NetworkMemory.record(networkKey, winner.profile.id, true)
-                        VpnStatus.set(VpnState.Connected(winner.profile.id, winner.profile.name, ok))
+                        recordBatchOutcome(winner.profile, AttemptResult.SUCCESS)
+                        VpnStatus.set(VpnState.Connected(winner.profile.id, winner.profile.name, ok!!))
                         return winner
+                    }
+                    if (winnerProof != null) {
+                        recordBatchOutcome(winner.profile, winnerProof.toAttemptResult())
+                        VpnStatus.log("${winner.profile.name} answered the local test but the VPN tunnel did not carry traffic; trying another server")
                     }
                 }
             }
@@ -1670,26 +1796,42 @@ class SmartVpnService : VpnService(), PlatformInterface {
         for (entry in order) {
             currentCoroutineContext().ensureActive()
             val ok = withContext(Dispatchers.IO) { selectAndProbe(api, entry) }
-            if (ok != null) {
+            // Same rule as the speed-test winner above: the loopback probe alone cannot establish Connected.
+            val proof = if (ok != null) tunnelProvenEndToEnd() else null
+            if (proof is Proof.Ok) {
                 list.filter { !result.containsKey(it.tag) }.forEach {
                     NetworkMemory.record(networkKey, it.profile.id, false)
                 }
                 NetworkMemory.record(networkKey, entry.profile.id, true)
-                VpnStatus.set(VpnState.Connected(entry.profile.id, entry.profile.name, ok))
+                recordBatchOutcome(entry.profile, AttemptResult.SUCCESS)
+                VpnStatus.set(VpnState.Connected(entry.profile.id, entry.profile.name, ok!!))
                 return entry
+            }
+            if (proof != null) {
+                recordBatchOutcome(entry.profile, proof.toAttemptResult())
+                VpnStatus.log("${entry.profile.name} answered the local test but the VPN tunnel did not carry traffic; trying another server")
             }
             NetworkMemory.record(networkKey, entry.profile.id, false)
         }
         return null
     }
 
-    private suspend fun verifyFixed(entry: Entry, networkKey: String): Entry? {
+    private suspend fun verifyFixed(entry: Entry, networkKey: String, selectedId: String? = null): Entry? {
         val api = clash ?: return null
         VpnStatus.set(VpnState.Connecting("Connecting to ${entry.profile.name}"))
         val ok = withContext(Dispatchers.IO) { selectAndProbe(api, entry) }
-        NetworkMemory.record(networkKey, entry.profile.id, ok != null)
-        if (ok == null) return null
-        VpnStatus.set(VpnState.Connected(entry.profile.id, entry.profile.name, ok))
+        // See chooseFastest: a successful local proxy probe is necessary but not sufficient. Only a real, OS-level,
+        // VPN-network-bound connection (tunnelProvenEndToEnd) proves app traffic actually crosses the tunnel.
+        val proof = if (ok != null) tunnelProvenEndToEnd() else null
+        if (proof != null && proof !is Proof.Ok) {
+            VpnStatus.log("${entry.profile.name} answered the local test but the VPN tunnel itself did not carry traffic; not shown as Connected")
+            recordHealth(entry.profile.id, entry.profile.name, networkKey, proof.toAttemptResult(), selectedId)
+        }
+        val verified = proof is Proof.Ok
+        NetworkMemory.record(networkKey, entry.profile.id, verified)
+        if (!verified) return null
+        recordHealth(entry.profile.id, entry.profile.name, networkKey, AttemptResult.SUCCESS, selectedId)
+        VpnStatus.set(VpnState.Connected(entry.profile.id, entry.profile.name, ok!!))
         return entry
     }
 
@@ -1759,7 +1901,9 @@ class SmartVpnService : VpnService(), PlatformInterface {
             VpnStatus.setPings(PingResults(VpnStatus.pings.value.ms, testing = true))
             try {
                 withContext(Dispatchers.IO) {
-                    val list = prepareEntries(all)
+                    // The "Test all" button has no notion of a fixed pick; nothing here should be exempted on
+                    // that basis alone.
+                    val list = prepareEntries(all, selectedId = null)
                     if (list.isEmpty()) return@withContext
                     startEngine(list, list.first(), withTun = false)
                     val result = clash!!.testAll(5000)

@@ -100,9 +100,13 @@ val Profile.hasTunnel: Boolean get() = tunnel != null
 /** Cisco AnyConnect entries are handed to the official Cisco Secure Client; this app has no engine for them. */
 val Profile.isCisco: Boolean get() = engine == "cisco"
 
-/** The servers Smart Connect may use: switched on, and matching the TCP/UDP choice. */
-fun usableProfiles(all: List<Profile>, settings: Settings): List<Profile> =
-    all.filter { it.id !in settings.excluded && !it.isCisco && !it.hasTunnel }.filter {
+/**
+ * The servers Smart Connect may use: switched on, matching the TCP/UDP choice, and not quarantined.
+ * [quarantined] is the set of profile ids HealthPolicy judged dead (see QuarantineStore); it defaults to empty so
+ * this stays a pure function callers (and existing tests) can use without pulling in QuarantineStore/Android.
+ */
+fun usableProfiles(all: List<Profile>, settings: Settings, quarantined: Set<String> = emptySet()): List<Profile> =
+    all.filter { it.id !in settings.excluded && !it.isCisco && !it.hasTunnel && it.id !in quarantined }.filter {
         when (settings.transport) {
             TransportMode.AUTO -> true
             TransportMode.TCP -> "tcp" in it.transports()
