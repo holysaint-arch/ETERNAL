@@ -1421,9 +1421,11 @@ class SmartVpnService : VpnService(), PlatformInterface {
     /**
      * Engine-agnostic end-to-end check: the real proof a socket bound to the actual Android VPN network (whichever
      * engine populated it) got an answer. This is the sing-box path's equivalent of [tunnelCarriesTraffic] -- the
-     * loopback proxy probe (selectAndProbe/ClashClient) proves the selected server itself is reachable, never that
-     * app traffic is actually going through the TUN interface (ETERNAL's own process is excluded from the tunnel by
-     * addDisallowedApplication in openTun, so a socket explicitly bound to the VPN network is the only honest test).
+     * loopback proxy probe (selectAndProbe/ClashClient) only proves the selected server itself is reachable from
+     * inside sing-box's own process, never that ordinary app traffic actually goes through the TUN interface, so a
+     * socket explicitly bound to the VPN network is the only honest test (see openTun -- ETERNAL's own process is no
+     * longer excluded from its own sing-box tunnel, precisely so this bind can succeed; it never worked while that
+     * exclusion was in place, which is why every sing-box profile used to fail this check 100% of the time).
      * Returns the full [Proof] (not just a boolean) so callers can tell a real failure ([Proof.NoTraffic]) apart from
      * an inconclusive one ([Proof.CannotVerify], e.g. the VPN network briefly not visible yet) the same way
      * [tryOpenVpn] already does -- conflating the two was how a profile could be blamed for an environment problem.
@@ -1546,6 +1548,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         val bindFailures = java.util.concurrent.atomic.AtomicInteger()
         val timeouts = java.util.concurrent.atomic.AtomicInteger()
         val noRoute = java.util.concurrent.atomic.AtomicInteger()
+        val refused = java.util.concurrent.atomic.AtomicInteger()
         val other = java.util.concurrent.atomic.AtomicInteger()
         val bindError = java.util.concurrent.atomic.AtomicReference<String?>(null)
         for (t in targets) {
@@ -1571,8 +1574,16 @@ class SmartVpnService : VpnService(), PlatformInterface {
                         } catch (e: java.net.ConnectException) {
                             val m = e.message.orEmpty()
                             when {
-                                m.contains("refused", true) || m.contains("ECONNREFUSED") ->
-                                    hits.offer(Hit(SystemClock.elapsedRealtime() - started, "${t.host}:${t.port} answered with a reset through the VPN network"))
+                                // A TCP reset used to count as proof the path is real ("something at the far end
+                                // answered"), but a reset is not only sent by a real remote host: right after a
+                                // network change, a Network whose kernel route/rule for a VPN is still being torn
+                                // down or rebuilt can itself bounce the connection immediately and locally, long
+                                // before anything leaves the device. That false "answer" is near-instant (tens of
+                                // ms), while a reset genuinely carried by the tunnel to 1.1.1.1/8.8.8.8/9.9.9.9 is
+                                // not -- this is the exact gap a stale-route reconnect can slip through as a false
+                                // Connected with a suspiciously low latency. A reset is now only ever neutral
+                                // evidence (see refused below), never proof on its own.
+                                m.contains("refused", true) || m.contains("ECONNREFUSED") -> refused.incrementAndGet()
                                 m.contains("unreachable", true) || m.contains("ENETUNREACH") || m.contains("EHOSTUNREACH") -> noRoute.incrementAndGet()
                                 else -> other.incrementAndGet()
                             }
@@ -1603,7 +1614,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
         }
         if (hit == null) hit = hits.poll()
         for (sock in sockets) { try { sock.close() } catch (e: Exception) { } }
-        val counts = "vpnNetworks=${vpnNetworks.size} targets=${targets.size} bindFailures=${bindFailures.get()} timeouts=${timeouts.get()} noRoute=${noRoute.get()} other=${other.get()}"
+        val counts = "vpnNetworks=${vpnNetworks.size} targets=${targets.size} bindFailures=${bindFailures.get()} timeouts=${timeouts.get()} noRoute=${noRoute.get()} refused=${refused.get()} other=${other.get()}"
         if (hit != null) {
             DiagnosticLog.event("PROOF", "${hit.how} in ${hit.ms} ms ($counts)")
             return Proof.Ok(hit.ms, hit.how)
@@ -1616,6 +1627,7 @@ class SmartVpnService : VpnService(), PlatformInterface {
             bindFailures = bindFailures.get(),
             noRoute = noRoute.get(),
             timeouts = timeouts.get(),
+            refused = refused.get(),
             other = other.get(),
         )) {
             is ProofClassification.Verdict.CannotVerify -> {
@@ -2206,13 +2218,20 @@ class SmartVpnService : VpnService(), PlatformInterface {
             }
         }
 
-        // The app's own traffic (profile checks, subscription downloads) stays outside the tunnel.
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (e: Exception) {
-            VpnStatus.log("Could not exclude the app from the VPN: ${e.message}")
-        }
-
+        // ETERNAL's own process used to be excluded here (addDisallowedApplication), on the theory that its own
+        // traffic -- profile checks, subscription downloads -- should stay outside the tunnel. That is also exactly
+        // why confirmTunnelTraffic/boundTunnelProbe (the real end-to-end check gating every "Connected" state for
+        // this engine) could never succeed: Android enforces a disallowed app's exclusion from a VPN's underlying
+        // Network at the UID level, for ALL use of that Network by that UID -- including an explicit
+        // Network.bindSocket() call from this very process, not only default/automatic routing. So the app that is
+        // supposed to prove the tunnel carries traffic was never able to reach that tunnel's Network at all, and
+        // every sing-box profile (VLESS/VMess/Trojan/Shadowsocks/Hysteria2/WireGuard) failed verification 100% of
+        // the time once that check started being enforced -- while OpenVPN's engine (openTun() below has no such
+        // exclusion) passed, because its own process was never excluded from its own tunnel in the first place.
+        // Removed to match OpenVPN's already-working model. sing-box's own outbound socket to the real remote
+        // server still bypasses this tunnel correctly via protect() (autoDetectInterfaceControl), which is a
+        // separate, lower-level mechanism unaffected by this change; this builder setting only ever governed normal
+        // default-routed traffic and explicit Network.bindSocket() calls.
         val pfd = builder.establish()
             ?: throw Exception("android: VPN was not established (permission revoked?)")
         synchronized(boxLock) { tunPfd = pfd }
