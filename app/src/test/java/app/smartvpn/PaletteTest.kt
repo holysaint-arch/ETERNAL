@@ -23,7 +23,7 @@ class PaletteTest {
     fun exactColors() {
         val p = eternalPalette()
         assertEquals(Color(0xFF000000), p.background)
-        assertEquals(Color(0xFF090909), p.surface)
+        assertEquals(Color(0xFF020204), p.surface) // Jan 2027 "Morphing Ring" theme's --bg-deep
         assertEquals(Color(0xFF111111), p.surfaceHigh)
         assertEquals(Color(0xFFFFFFFF), p.text)
         assertEquals(Color(0xFFA0A0A0), p.muted)

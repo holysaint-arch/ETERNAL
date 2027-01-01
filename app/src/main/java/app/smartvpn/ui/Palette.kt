@@ -100,10 +100,13 @@ fun eternalPalette(dark: Boolean = true, violet: Boolean = false): Palette {
     if (violet) return violetPalette()
     if (!dark) return lightPalette()
     // Pure black and white. The design uses no accent color at all; hierarchy comes from white, grey and borders.
+    // Jan 2027 "Morphing Ring" refresh: bg-void/bg-deep, text-secondary/muted/disabled and the glass border alphas
+    // below are the exact tokens from that theme (see Glass.kt's dark brushesFor() for the matching glass-surface
+    // and glass-sheen gradients).
     val white = Color(0xFFFFFFFF)
     return Palette(
         background = Color(0xFF000000),
-        surface = Color(0xFF090909),
+        surface = Color(0xFF020204),
         surfaceHigh = Color(0xFF111111),
         glow = white,
         glowSecondary = Color(0xFFA0A0A0),
@@ -115,6 +118,12 @@ fun eternalPalette(dark: Boolean = true, violet: Boolean = false): Palette {
         warn = Color(0xFFA0A0A0),
         danger = white,
         fonts = FontFamily.SansSerif,
+        hairline = Color.White.copy(alpha = 0.15f),
+        hairlineStrong = Color.White.copy(alpha = 0.45f),
+        borderSoft = Color.White.copy(alpha = 0.15f),
+        borderStrong = Color.White.copy(alpha = 0.45f),
+        faint = Color(0xFF727272),
+        disabled = Color(0xFF555555),
     )
 }
 

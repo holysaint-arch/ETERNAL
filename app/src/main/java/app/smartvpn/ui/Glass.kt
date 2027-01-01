@@ -42,21 +42,21 @@ private fun violetBrushes() = GlassBrushes(
 )
 
 private fun brushesFor(dark: Boolean): GlassBrushes = if (dark) {
+    // Jan 2027 "Morphing Ring" theme: --glass-surface is a vertical (not diagonal) gradient between two near-black
+    // greys at high opacity -- rgba(24,24,28,.72) to rgba(7,7,10,.88) -- with --glass-sheen layered on top as its
+    // own vertical highlight (white .08 -> .015 fading out by 52% down the panel). Compose still can't blur what's
+    // behind a panel, so both layers are tinted brushes exactly as before; only the direction and stop colors moved
+    // to match the new spec.
     GlassBrushes(
-        tint = Brush.linearGradient(
-            0f to Color.White.copy(alpha = 0.075f),
-            0.48f to Color.White.copy(alpha = 0.018f),
-            1f to Color.Black.copy(alpha = 0.68f),
-            start = Offset.Zero,
-            end = Offset.Infinite,
+        tint = Brush.verticalGradient(
+            0f to Color(0xFF18181C).copy(alpha = 0.72f),
+            1f to Color(0xFF07070A).copy(alpha = 0.88f),
         ),
-        sheen = Brush.linearGradient(
-            0f to Color.White.copy(alpha = 0.065f),
-            0.44f to Color.White.copy(alpha = 0.018f),
-            0.446f to Color.Transparent,
+        sheen = Brush.verticalGradient(
+            0f to Color.White.copy(alpha = 0.08f),
+            0.45f to Color.White.copy(alpha = 0.015f),
+            0.52f to Color.Transparent,
             1f to Color.Transparent,
-            start = Offset.Zero,
-            end = Offset.Infinite,
         ),
     )
 } else {
@@ -84,7 +84,7 @@ private fun Modifier.smoked(shape: Shape, strong: Boolean, highlight: Boolean): 
     val brushes = remember(p.dark, p.violet) { if (p.violet) violetBrushes() else brushesFor(p.dark) }
     val topLine = if (p.violet) Color(0xFFEDE9FE).copy(alpha = 0.45f) else Color.White.copy(alpha = if (p.dark) 0.55f else 0.95f)
     this
-        .background(if (p.violet) Color(0xFF07050D) else if (p.dark) Color(0xFF050505) else Color.Transparent, shape)
+        .background(if (p.violet) Color(0xFF07050D) else if (p.dark) Color(0xFF07070A) else Color.Transparent, shape)
         .background(brushes.tint, shape)
         .background(brushes.sheen, shape)
         .border(1.dp, if (strong) p.borderStrong else p.borderSoft, shape)
